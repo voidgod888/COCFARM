@@ -26,6 +26,8 @@ ENGINE = ["bot", "game", "screens", "vision", "text", "geometry", "redline", "de
           "friendly", "history", "accounts", "redact", "notify", "instances", "catalog", "townhall",
           # the platform layer's interface, the clipboard and ADB: importable without Windows' modules
           "platform", "platform.base", "platform.win_clipboard", "device", "touch", "adb_server",
+          # Engine runner (platform-neutral wiring and restart policy)
+          "engine", "engine.runner",
           # Bot's parts (farmbot/botparts)
           *[f"botparts.{p.stem}" for p in sorted((ROOT / "farmbot" / "botparts").glob("*.py")) if p.stem != "__init__"],
           *[f"tasks.{p.stem}" for p in sorted((ROOT / "farmbot" / "tasks").glob("*.py")) if p.stem != "__init__"]]

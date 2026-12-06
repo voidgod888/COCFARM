@@ -8,8 +8,11 @@ anything the base had that the scouting numbers didn't show.
 from __future__ import annotations
 
 import csv
+import os
+import tempfile
+import threading
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Iterable
 
@@ -79,9 +82,20 @@ def _upgrade_header(path: Path) -> None:
     with path.open(newline="", encoding="utf-8") as f:
         f.readline()  # (the old header)
         rest = f.read()
-    with path.open("w", newline="", encoding="utf-8") as f:
-        csv.writer(f).writerow(COLUMNS)
-        f.write(rest)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, newline="", encoding="utf-8") as tmp:
+            tmp_path = tmp.name
+            csv.writer(tmp).writerow(COLUMNS)
+            tmp.write(rest)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def add(a: Loot, b: Loot) -> Loot:
@@ -147,7 +161,9 @@ def _int(value: str | None) -> int | None:
 # Rows read, by file: (its size and time changed, its rows). The window and
 # the dashboard read every account's history after each attack and on each
 # refresh; a file unchanged since isn't read again.
+_READ_MAX = 64
 _READ: dict[Path, tuple[tuple[int, int], list[Row]]] = {}
+_READ_LOCK = threading.Lock()
 
 
 def read_all(path: str | Path) -> list[Row]:
@@ -160,11 +176,16 @@ def read_all(path: str | Path) -> list[Row]:
     if not path.is_file():
         return []
     key = (stat.st_size, stat.st_mtime_ns)
-    known = _READ.get(path)
-    if known is not None and known[0] == key:
-        return list(known[1])
+    with _READ_LOCK:
+        known = _READ.get(path)
+        if known is not None and known[0] == key:
+            return list(known[1])
     rows = _read(path)
-    _READ[path] = (key, rows)
+    with _READ_LOCK:
+        _READ.pop(path, None)
+        while len(_READ) >= _READ_MAX:
+            del _READ[next(iter(_READ))]
+        _READ[path] = (key, rows)
     return list(rows)
 
 
@@ -273,3 +294,65 @@ def by_account(rows: list[Row]) -> list[Standing]:
         standings.append(Standing(account, summary(rows), per_hour(rows)))
     standings.sort(key=lambda s: (-s.summary.attacks, s.account.lower()))
     return standings
+
+
+def star_distribution(rows: list[Row]) -> dict[int, int]:
+    """Attack counts grouped by star outcome ``0..3`` (unknown stars omitted)."""
+    counts = {0: 0, 1: 0, 2: 0, 3: 0}
+    for row in rows:
+        if row.stars is not None and 0 <= row.stars <= 3:
+            counts[row.stars] += 1
+    return counts
+
+
+def daily_series(rows: list[Row], days: int = 7, today: date | None = None) -> list[dict]:
+    """Daily attack counts and summed loot over ``days`` consecutive days ending
+    at ``today`` (oldest first, zero-filled for idle days)."""
+    if days <= 0:
+        return []
+    end = today or date.today()
+    totals = daily_totals(rows)
+    out = []
+    for offset in range(days - 1, -1, -1):
+        d = end - timedelta(days=offset)
+        count, loot = totals.get(d, (0, Loot(0, 0, 0)))
+        out.append({"date": d.isoformat(), "label": d.strftime("%b %d"), "attacks": count,
+                    "gold": loot.gold, "elixir": loot.elixir, "dark": loot.dark})
+    return out
+
+
+def efficiency(rows: list[Row]) -> dict:
+    """Summary and per-search/per-hour efficiency metrics over ``rows``."""
+    ordered = sorted(rows, key=lambda r: r.time)
+    s = summary(ordered)
+    hour = per_hour(ordered)
+    both = [r for r in ordered if r.gained is not None and r.searches is not None]
+    searches_with_gain = sum(r.searches for r in both if r.searches is not None)
+    if searches_with_gain > 0:
+        total_gain = sum_loot(r.gained for r in both)
+        per_search = (
+            round(total_gain.gold / searches_with_gain),
+            round(total_gain.elixir / searches_with_gain),
+            round(total_gain.dark / searches_with_gain),
+        )
+    else:
+        per_search = (None, None, None)
+    return {
+        "attacks": s.attacks,
+        "wins": s.wins,
+        "losses": s.losses,
+        "win_rate": s.win_rate,
+        "avg_stars": s.stars,
+        "avg_damage": s.damage,
+        "avg_searches": s.searches,
+        "total_searches": s.total_searches,
+        "avg_gold": s.gained.gold if s.gained is not None else None,
+        "avg_elixir": s.gained.elixir if s.gained is not None else None,
+        "avg_dark": s.gained.dark if s.gained is not None else None,
+        "gold_per_search": per_search[0],
+        "elixir_per_search": per_search[1],
+        "dark_per_search": per_search[2],
+        "per_hour_gold": hour.gold if hour is not None else None,
+        "per_hour_elixir": hour.elixir if hour is not None else None,
+        "per_hour_dark": hour.dark if hour is not None else None,
+    }

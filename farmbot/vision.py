@@ -42,28 +42,34 @@ class TemplateLibrary:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self._cache: dict[Path, tuple[float, np.ndarray, np.ndarray | None]] = {}
+        self._lock = threading.RLock()
 
     def _read(self, path: Path) -> tuple[np.ndarray, np.ndarray | None]:
         # Keyed on the file's time stamp so a picture re-captured in the
         # GUI is picked up by a bot that is already running.
         stamp = path.stat().st_mtime
-        cached = self._cache.get(path)
-        if cached is None or cached[0] != stamp:
-            image = imagefile.read(str(path), cv2.IMREAD_UNCHANGED)
-            if image is None:
-                raise FileNotFoundError(f"cannot read template {path}")
-            mask = None
-            if image.ndim == 2:
-                image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
-            elif image.shape[2] == 4:
-                # A see-through picture (an object cut out of the ground) is
-                # matched on its solid pixels only: what's behind it differs.
-                alpha = image[..., 3]
-                if (alpha < 255).any():
-                    mask = np.where(alpha > 0, 255, 0).astype(np.uint8)
-                image = np.ascontiguousarray(image[..., :3])
-            self._cache[path] = cached = (stamp, image, mask)
-        return cached[1], cached[2]
+        with self._lock:
+            cached = self._cache.get(path)
+            if cached is not None and cached[0] == stamp:
+                return cached[1], cached[2]
+        image = imagefile.read(str(path), cv2.IMREAD_UNCHANGED)
+        if image is None:
+            raise FileNotFoundError(f"cannot read template {path}")
+        mask = None
+        if image.ndim == 2:
+            image = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        elif image.shape[2] == 4:
+            # A see-through picture (an object cut out of the ground) is
+            # matched on its solid pixels only: what's behind it differs.
+            alpha = image[..., 3]
+            if (alpha < 255).any():
+                mask = np.where(alpha > 0, 255, 0).astype(np.uint8)
+            image = np.ascontiguousarray(image[..., :3])
+        with self._lock:
+            cached = self._cache.get(path)
+            if cached is None or cached[0] != stamp:
+                self._cache[path] = cached = (stamp, image, mask)
+            return cached[1], cached[2]
 
     def _load(self, path: Path) -> np.ndarray:
         return self._read(path)[0]
@@ -126,7 +132,7 @@ def match_template(
     if area.shape[0] < th or area.shape[1] < tw:
         return []
     if mask is not None:
-        scores = cv2.matchTemplate(area, template, cv2.TM_CCOEFF_NORMED, mask=cv2.merge([mask] * 3))
+        scores = cv2.matchTemplate(area, template, cv2.TM_CCOEFF_NORMED, mask=_mask3(mask))
         scores[~np.isfinite(scores)] = -1  # flat spots divide by zero
         ys, xs = np.where(scores >= threshold)
         hits = [(float(scores[y, x]), int(x), int(y)) for y, x in zip(ys, xs)]
@@ -216,12 +222,87 @@ def _half(area: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return small, grey
 
 
-def _coarse_spots(small: np.ndarray, grey: np.ndarray, tsmall: np.ndarray, bar: float) -> list[tuple[int, int]] | None:
+def _array_sample(arr: np.ndarray) -> bytes:
+    """Quick content stamp so cached results invalidate if ``arr`` is edited in place."""
+    if arr.nbytes <= 2048:
+        return arr.tobytes()
+    return arr[::7, ::7].tobytes() if arr.ndim >= 2 else arr[::7].tobytes()
+
+
+class _WeakArrayCache:
+    """Bounded, thread-safe weakref cache keyed by array identity, shape,
+    strides, extra hashables, and a pixel sample."""
+
+    def __init__(self, maxsize: int) -> None:
+        self._maxsize = maxsize
+        self._data: dict[tuple, tuple[object, bytes, object]] = {}
+        self._lock = threading.RLock()
+
+    def get_or_build(self, arr: np.ndarray, extra: tuple, build):
+        key = (arr.__array_interface__["data"][0], arr.shape, arr.strides, extra)
+        sample = _array_sample(arr)
+        with self._lock:
+            kept = self._data.get(key)
+            if kept is not None and kept[1] == sample:
+                return kept[2]
+        value = build()
+
+        def forget(_ref, key=key) -> None:
+            with self._lock:
+                entry = self._data.get(key)
+                if entry is not None and entry[0] is _ref:
+                    del self._data[key]
+
+        try:
+            holder: object = weakref.ref(_owner(arr), forget)
+        except TypeError:  # memory not owned by an array: held directly
+            holder = arr
+        with self._lock:
+            self._data.pop(key, None)
+            while len(self._data) >= self._maxsize:
+                del self._data[next(iter(self._data))]
+            self._data[key] = (holder, sample, value)
+        return value
+
+
+_COARSE_TEMPLATES = _WeakArrayCache(256)
+_MASK3_CACHE = _WeakArrayCache(128)
+_RESIZED_CACHE = _WeakArrayCache(256)
+
+
+def _mask3(mask: np.ndarray) -> np.ndarray:
+    """Three-channel mask for ``cv2.matchTemplate``, cached per mask array."""
+    return _MASK3_CACHE.get_or_build(mask, (), lambda: cv2.merge([mask] * 3))
+
+
+def _template_coarse(template: np.ndarray) -> tuple[np.ndarray, np.ndarray | None, bool]:
+    """Half-size template, its grey copy, and whether it has enough contrast for grey matching."""
+    th, tw = template.shape[:2]
+
+    def build():
+        tsmall = cv2.resize(template, (tw // 2, th // 2), interpolation=cv2.INTER_AREA)
+        tgrey = cv2.cvtColor(tsmall, cv2.COLOR_BGR2GRAY) if tsmall.ndim == 3 and tsmall.shape[2] == 3 else None
+        use_grey = tgrey is not None and float(tgrey.std()) >= GREY_MIN_CONTRAST
+        return tsmall, tgrey, use_grey
+
+    return _COARSE_TEMPLATES.get_or_build(template, (), build)
+
+
+def _coarse_spots(
+    small: np.ndarray,
+    grey: np.ndarray,
+    tsmall: np.ndarray,
+    bar: float,
+    tgrey: np.ndarray | None = None,
+    use_grey: bool | None = None,
+) -> list[tuple[int, int]] | None:
     """Half-size positions ``(x, y)`` where ``tsmall`` scores ``bar`` or
     more in colour, one per neighbourhood; ``None`` for too many."""
-    tgrey = cv2.cvtColor(tsmall, cv2.COLOR_BGR2GRAY) if tsmall.ndim == 3 and tsmall.shape[2] == 3 else None
+    if use_grey is None:
+        tgrey = cv2.cvtColor(tsmall, cv2.COLOR_BGR2GRAY) if tsmall.ndim == 3 and tsmall.shape[2] == 3 else None
+        use_grey = tgrey is not None and float(tgrey.std()) >= GREY_MIN_CONTRAST
     spots: list[tuple[int, int]] | None = None
-    if tgrey is not None and grey is not small and float(tgrey.std()) >= GREY_MIN_CONTRAST:
+    if use_grey and tgrey is not None and grey is not small:
         first = cv2.matchTemplate(grey, tgrey, cv2.TM_CCOEFF_NORMED)
         near = first >= bar - GREY_DROP
         if not near.any():
@@ -257,8 +338,8 @@ def _coarse_hits(area: np.ndarray, template: np.ndarray, threshold: float) -> li
     if min(th, tw) < COARSE_MIN or min(area.shape[:2]) < 2 * min(th, tw):
         return None
     small, grey = _half(area)
-    tsmall = cv2.resize(template, (tw // 2, th // 2), interpolation=cv2.INTER_AREA)
-    spots = _coarse_spots(small, grey, tsmall, threshold - COARSE_DROP)
+    tsmall, tgrey, use_grey = _template_coarse(template)
+    spots = _coarse_spots(small, grey, tsmall, threshold - COARSE_DROP, tgrey, use_grey)
     if not spots:
         return spots
     found: dict[tuple[int, int], float] = {}
@@ -279,9 +360,12 @@ def _coarse_hits(area: np.ndarray, template: np.ndarray, threshold: float) -> li
 # remembered for it. Only these two sizes are tried, so a window caught
 # mid-animation can't lock in a wrong one.
 def _resized(image: np.ndarray, scale: float) -> np.ndarray:
+    scale = float(scale)
     if scale == 1.0:
         return image
-    return cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+    return _RESIZED_CACHE.get_or_build(
+        image, (scale,), lambda: cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR),
+    )
 
 
 ADAPTIVE_NEAR = 0.15  # a picture this close to matching at the window size gets the fine size search
@@ -330,6 +414,7 @@ class Vision:
     def __init__(self, library: TemplateLibrary, default_threshold: float = 0.85, adaptive: bool = True):
         self.library = library
         self.default_threshold = default_threshold
+        self._lock = threading.RLock()
         self._fonts: dict[str, Font] = {}
         # Window size relative to the HUD (1 / UI scale; see ``best_scale``),
         # and template name -> the size it matched at.
@@ -346,12 +431,16 @@ class Vision:
     def font(self, name: str) -> Font:
         """The digit font in the folder ``name`` (loaded once). Raises
         FileNotFoundError if there's no such folder."""
-        if name not in self._fonts:
-            directory = self.library.root / name
-            if not directory.is_dir():
-                raise FileNotFoundError(f"no font directory {directory}; see 'farmbot learn-digits'")
-            self._fonts[name] = Font.load(directory)
-        return self._fonts[name]
+        with self._lock:
+            cached = self._fonts.get(name)
+        if cached is not None:
+            return cached
+        directory = self.library.root / name
+        if not directory.is_dir():
+            raise FileNotFoundError(f"no font directory {directory}; see 'farmbot learn-digits'")
+        loaded = Font.load(directory)
+        with self._lock:
+            return self._fonts.setdefault(name, loaded)
 
     def find_all(
         self,
@@ -372,47 +461,63 @@ class Vision:
                 # A cut-out (map objects, seen at the map's one size): its own size only.
                 matches.extend(match_template(screen, image, threshold, region, tname, mask=mask))
                 continue
-            cached = self.scales.get(tname, 1.0)
+            with self._lock:
+                cached = self.scales.get(tname, 1.0)
+                window_scale = self.window_scale
+                fixed = tname in self.fixed_scales
+                two_sizes = self._two_sizes(tname)
             found = match_template(screen, _resized(image, cached), threshold, region, tname)
-            if found and tname not in self.scales:
-                # Seen at its own size: later misses mean it isn't there, so
-                # they skip the look at the window size below (half the work).
-                self.scales[tname] = 1.0
-            if not found and cached != 1.0 and tname not in self.fixed_scales:
+            if found:
+                with self._lock:
+                    if tname not in self.scales:
+                        # Seen at its own size: later misses mean it isn't there, so
+                        # they skip the look at the window size below (half the work).
+                        self.scales[tname] = 1.0
+            if not found and cached != 1.0 and not fixed:
                 # A size learned once (say, mid-animation) can be wrong for
                 # good: fall back to the picture's own size.
                 found = match_template(screen, image, threshold, region, tname)
                 if found:
-                    self.scales[tname] = 1.0
-            if not found and self.scales.get(tname) == 1.0 and self.window_scale != 1.0 and self._two_sizes(tname):
-                found = match_template(screen, _resized(image, self.window_scale), threshold, region, tname)
+                    with self._lock:
+                        self.scales[tname] = 1.0
+            with self._lock:
+                scale_is_one = self.scales.get(tname) == 1.0
+                in_scales = tname in self.scales
+            if not found and scale_is_one and window_scale != 1.0 and two_sizes:
+                found = match_template(screen, _resized(image, window_scale), threshold, region, tname)
                 if found:
-                    self.scales[tname] = self.window_scale
+                    with self._lock:
+                        self.scales[tname] = window_scale
             # Seen at its own size once, it may still really be the window size: a
             # button that only just passes at its own size (the Next button on an
             # 860 x 672 screen, popping in) mustn't lock that size in. Looked at
             # again now and then (each look costs a match).
-            relook = self.scales.get(tname) == 1.0 and tname not in self.fixed_scales
-            if not found and self.adaptive and (tname not in self.scales or relook) and self.window_scale != 1.0 \
+            relook = scale_is_one and not fixed
+            if not found and self.adaptive and (not in_scales or relook) and window_scale != 1.0 \
                     and (self._ready(tname) or self._there_now(screen, image, tname, threshold, region)):
-                if match_template(screen, _resized(image, self.window_scale), threshold - ADAPTIVE_NEAR, region):
+                if match_template(screen, _resized(image, window_scale), threshold - ADAPTIVE_NEAR, region):
                     # Most misses are buttons that simply aren't on screen: one
                     # look at the window size rules them out before the fine search.
-                    scale, score = best_scale(screen, image, [1.0, self.window_scale], region)
+                    scale, score = best_scale(screen, image, [1.0, window_scale], region)
                     if score >= threshold:
-                        self.scales[tname] = scale
+                        with self._lock:
+                            self.scales[tname] = scale
                         found = match_template(screen, _resized(image, scale), threshold, region, tname)
                     else:
-                        self._rest[tname] = ADAPTIVE_REST
-                        self._nearly.add(tname)
+                        with self._lock:
+                            self._rest[tname] = ADAPTIVE_REST
+                            self._nearly.add(tname)
                 elif relook:
-                    self._rest[tname] = ADAPTIVE_REST
+                    with self._lock:
+                        self._rest[tname] = ADAPTIVE_REST
             matches.extend(found)
         return sorted(matches, key=lambda m: -m.score)
 
     def likeness(self, screen: np.ndarray, image: np.ndarray) -> float:
         """Best score of ``image`` at its own size or the window's."""
-        return max(_score(screen, _resized(image, s)) for s in {1.0, self.window_scale})
+        with self._lock:
+            sizes = {1.0, self.window_scale}
+        return max(_score(screen, _resized(image, s)) for s in sizes)
 
     def _two_sizes(self, tname: str) -> bool:
         return any(tname == n or tname.startswith(n + "/") for n in self.two_sizes)
@@ -422,18 +527,22 @@ class Vision:
         """Resting after a near miss, whether the picture now passes at the
         window size: a button caught popping in mustn't go unseen for the
         whole rest (the search's Next is only waited for so long)."""
-        return tname in self._nearly and bool(
-            match_template(screen, _resized(image, self.window_scale), threshold, region))
+        with self._lock:
+            nearly = tname in self._nearly
+            window_scale = self.window_scale
+        return nearly and bool(
+            match_template(screen, _resized(image, window_scale), threshold, region))
 
     def _ready(self, tname: str) -> bool:
         """Whether a fine size search for ``tname`` may run now (after one
         found nothing, it rests for a number of misses)."""
-        left = self._rest.get(tname, 0)
-        if left:
-            self._rest[tname] = left - 1
-        else:
-            self._nearly.discard(tname)
-        return not left
+        with self._lock:
+            left = self._rest.get(tname, 0)
+            if left:
+                self._rest[tname] = left - 1
+            else:
+                self._nearly.discard(tname)
+            return not left
 
     def find(
         self,

@@ -119,3 +119,51 @@ def test_the_window_starts_and_stops_it(tmp_path):
     finally:
         instances.emulators, instances.choices = saved
         FarmbotWindow.LAZY_PAGES = lazy
+
+
+def test_dashboard_renders_trends_summary_and_security_headers(dashboards):
+    rich = snapshot()
+    rich["daily"] = [
+        {"date": "2026-06-01", "label": "Jun 01", "attacks": 4, "gold": 1200000, "elixir": 900000, "dark": 8500},
+        {"date": "2026-06-02", "label": "Jun 02", "attacks": 0, "gold": 0, "elixir": 0, "dark": 0},
+    ]
+    rich["stars"] = {3: 3, 2: 1, 1: 0, 0: 0}
+    rich["summary"] = {
+        "attacks": 4, "wins": 4, "losses": 0, "win_rate": 1.0,
+        "avg_stars": 2.75, "avg_damage": 88.0, "avg_searches": 6.5, "total_searches": 26,
+        "avg_gold": 300000, "avg_elixir": 225000, "avg_dark": 2125,
+        "gold_per_search": 46154, "elixir_per_search": 34615, "dark_per_search": 327,
+        "per_hour_gold": 900000, "per_hour_elixir": 675000, "per_hour_dark": 6375,
+    }
+    board = dashboards(lambda: rich, 0)
+    with urllib.request.urlopen(f"http://127.0.0.1:{board.port}/", timeout=5) as resp:
+        assert resp.status == 200
+        assert "default-src 'none'" in resp.headers.get("Content-Security-Policy", "")
+        assert resp.headers.get("Cache-Control") == "no-store"
+        assert resp.headers.get("X-Content-Type-Options") == "nosniff"
+        assert resp.headers.get("Referrer-Policy") == "no-referrer"
+        page = resp.read().decode()
+    assert "<svg" in page and "id='daily-chart'" in page
+    assert "id='stars-bar'" in page and "3★:" in page
+    assert "id='summary-strip'" in page and "Loot / search" in page
+    assert "pill-ok" in page
+    assert "id='recent-account'" in page and "id='recent-search'" in page
+    assert "fetch('/api'" in page
+
+
+def test_lan_auth_accepts_custom_and_bearer_headers(dashboards):
+    board = dashboards(snapshot, 0, lan=True, token="s3cret", host="127.0.0.1")
+
+    def request_with_headers(path: str, headers: dict[str, str]) -> int:
+        req = urllib.request.Request(f"http://127.0.0.1:{board.port}{path}", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status
+        except urllib.error.HTTPError as exc:
+            return exc.code
+
+    assert request_with_headers("/api", {"X-COCFARM-Token": "s3cret"}) == 200
+    assert request_with_headers("/api", {"X-COCFARM-Token": "wrong"}) == 403
+    assert request_with_headers("/api", {"Authorization": "Bearer s3cret"}) == 200
+    assert request_with_headers("/api", {"Authorization": "bearer s3cret"}) == 200
+    assert request_with_headers("/api", {"Authorization": "Bearer wrong"}) == 403

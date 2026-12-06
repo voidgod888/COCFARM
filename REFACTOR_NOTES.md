@@ -561,3 +561,12 @@ Nothing. `bot.py` keeps importing the names that moved.
 - **`gui.py`'s `setLevel(INFO)`** (its second logging setup) stays. It is behaviour: with `--verbose`, the window still cuts logging back to INFO when it opens. Removing it would change what the log panel and the daily log show, so that's the user's call.
 - **The rest of `bot.py`** (the game and recovery, village chores, upgrades, the round): these read the module constants tests patch, so they move only with those tests updated to patch the new home.
 - **Other files over 500 lines** (section "Files over 500 lines"): unchanged.
+
+---
+
+### Done after that (follow-up pass)
+
+- **`tasks/attack.py`:** replaced all literal waits with 13 named timing constants (`COUNT_SETTLE_POLL`, `STOP_GAME_WAIT`, `END_CONFIRM_BEAT`, `END_OK_TIMEOUT`, `RESULT_INITIAL_WAIT`, `RECONNECT_SETTLE`, `RESULT_POLL`, `RETURN_GONE_POLL`, `RESULT_READ_POLL`, `BAR_SCROLL_WAIT`, `INTO_BATTLE_POLL`, `ABILITY_TAP_WAIT`, `HURT_ABILITY_TAP_WAIT`), added `log.debug` visibility on font-load errors in `read_result`, and extracted `_end_battle_now`, `_locate_battlefield`, and `_select_attack_front`.
+- **Wall confirmation dedupe (`tasks/build_list.py`, `tasks/village.py`, `tasks/builder.py`):** added shared `build_list.confirm_wall_window` and routed both `village._confirm_walls` and `builder._confirm_walls` through it (preserving `on_gems` screenshot capture vs `gems_result=False`).
+- **Platform-neutral runner (`farmbot/engine/runner.py`):** extracted `RESTART_WAITS`, `RESTARTS_MOST`, `RESTART_WINDOW`, `NEEDS_YOU`, `restart_wait`, `build_vision`, `build_game`, and `build_bot` so `cli.py` and `gui.py` share runner wiring without Qt/Windows imports (`tests/test_engine_imports.py` and `tests/test_engine_runner.py` enforce the boundary and monkeypatch compatibility).
+- **Reliability, OpenCV/OCR performance, CI & web dashboard:** added `RLock` + bounded `WeakArrayCache` in `vision.py`; LUT indexing, cached morphology kernels, single-pass HSV reuse, and vectorized `Font.classify` across `redline.py`, `deployzone.py`, and `text.py`; safe crop/bound clamping across `donate.py`, `clan.py`, `builder.py`, `village.py`, and `splash.py`; bounded cached reads, atomic CSV header upgrades, and analytics helpers (`star_distribution`, `daily_series`, `efficiency`) in `history.py`; upgraded `web.py` (CSP header, `X-COCFARM-Token` / `Authorization: Bearer` header support, status pills, 7-day SVG chart, star bar, efficiency strip, table filters, and live `/api` polling); and added `.github/workflows/tests.yml`.

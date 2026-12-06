@@ -33,7 +33,7 @@ from farmbot.config import BuilderConfig
 from farmbot.geometry import Rect
 from farmbot.tasks.search import Loot
 from farmbot.game import VIEW_AREA, VIEW_NEAR, VIEW_STILL, Game, T, view_change, view_shift
-from farmbot.tasks.build_list import asks_for_gems
+from farmbot.tasks.build_list import asks_for_gems, confirm_wall_window
 from farmbot.tasks import village
 from farmbot.vision import Match, Vision
 
@@ -966,28 +966,26 @@ def _confirm_walls(game: Game, timeout: float = WINDOW_TIMEOUT) -> bool:
     """Accept the window Upgrade opened: after Upgrade More, an "Upgrade
     Walls" question with Okay; for one wall, the upgrade window's green
     price button."""
-    deadline = game.clock() + timeout
-    while True:
-        game.refresh()
-        okay = game.find(T.OKAY) if game.has(T.OKAY) else None
-        button = (okay.x, okay.y) if okay else None
-        title = game.find(T.BB_UPGRADE_TITLE) if button is None else None
+    def find_button(g: Game):
+        okay = g.find(T.OKAY) if g.has(T.OKAY) else None
+        if okay:
+            return (okay.x, okay.y)
+        title = g.find(T.BB_UPGRADE_TITLE)
         if title is not None:
-            button = _green_button(game.screen, (title.x - 360, title.y + 450, title.x + 600, title.y + 720))
-        if button is not None:
-            if asks_for_gems(game, button[1]):
-                log.warning("Builder walls: the upgrade asks for gems; leaving it alone")
-                return False
-            game.tap(*button)
-            return True
-        if game.clock() >= deadline:
-            return False
-        game.wait(POLL)
+            return _green_button(g.screen, (title.x - 360, title.y + 450, title.x + 600, title.y + 720))
+        return None
+
+    return bool(confirm_wall_window(game, find_button, timeout, POLL, "Builder walls", gems_result=False))
 
 
 def _is_green(screen: np.ndarray, match) -> bool:
-    x0, y0 = match.x - match.w // 2, match.y - match.h // 2
-    patch = cv2.cvtColor(screen[y0:y0 + match.h, x0:x0 + match.w], cv2.COLOR_BGR2HSV)
+    sh, sw = screen.shape[:2]
+    left, top = match.x - match.w // 2, match.y - match.h // 2
+    x0, y0 = max(0, left), max(0, top)
+    x1, y1 = min(sw, left + match.w), min(sh, top + match.h)
+    if x1 <= x0 or y1 <= y0:
+        return False
+    patch = cv2.cvtColor(screen[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
     return float(np.median(patch[:, :, 1])) > 60 and 30 <= float(np.median(patch[:, :, 0])) <= 70
 
 

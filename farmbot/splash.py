@@ -175,7 +175,7 @@ def ask(text: str, buttons: list[str], detail: str = "") -> int | None:
     from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
     splash = _splash
-    if splash is None:
+    if splash is None or not buttons:
         return None
     centre = splash.start.center()
     card = QRectF(centre.x() - ASK_WIDTH / 2, centre.y() - ASK_HEIGHT / 2, ASK_WIDTH, ASK_HEIGHT)

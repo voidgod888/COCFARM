@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Iterable
+from typing import Callable, Iterable
 
 import cv2
 import numpy as np
@@ -1027,6 +1027,39 @@ def asks_for_gems(game: Game, button_y: int) -> bool:
         return True  # can't check, so don't risk it
     [(_, gem)] = game.vision.library.get(T.GEM)[:1]
     return shows_gems(game.screen, max(120, button_y - GEM_ABOVE_BUTTON), button_y + GEM_BELOW_BUTTON, gem)
+
+
+def confirm_wall_window(
+    game: Game,
+    find_button: Callable[[Game], tuple[int, int] | Match | None],
+    timeout: float,
+    poll: float,
+    label: str,
+    on_gems: Callable[[Game], object] | None = None,
+    gems_result: object = False,
+) -> object:
+    """Poll for a wall upgrade window's confirmation button, refuse if it
+    asks for gems (running ``on_gems`` and returning ``gems_result``), else
+    tap it and return True (or False on timeout)."""
+    deadline = game.clock() + timeout
+    while True:
+        game.refresh()
+        target = find_button(game)
+        if target is not None:
+            y = target.y if isinstance(target, Match) else target[1]
+            if asks_for_gems(game, y):
+                log.warning("%s: the upgrade asks for gems; leaving it alone", label)
+                if on_gems is not None:
+                    on_gems(game)
+                return gems_result
+            if isinstance(target, Match):
+                game.tap_match(target)
+            else:
+                game.tap(*target)
+            return True
+        if game.clock() >= deadline:
+            return False
+        game.wait(poll)
 
 
 def close_windows(game: Game, list_close_y: int) -> None:

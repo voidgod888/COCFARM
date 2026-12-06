@@ -28,14 +28,14 @@ from farmbot.redline import SIDE_ANGLES, RedLine
 log = logging.getLogger(__name__)
 
 
-def building_area(screen: np.ndarray, cfg: ZoneConfig) -> np.ndarray | None:
+def building_area(screen: np.ndarray, cfg: ZoneConfig, hsv: np.ndarray | None = None) -> np.ndarray | None:
     """Convex hull of the bright building-area grass, or ``None``.
 
     The grass is a little darker on some screens (the scouting view is
     dimmed slightly on some emulators), so a darker threshold is tried when
     the configured one finds nothing.
     """
-    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
+    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV) if hsv is None else hsv
     for darker in (0, 10, 20):
         hull = _grass_hull(hsv, cfg, cfg.grass_min_value - darker)
         if hull is not None:
@@ -57,7 +57,9 @@ def _grass_hull(hsv: np.ndarray, cfg: ZoneConfig, v_min: int) -> np.ndarray | No
     keep = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] * step * step >= cfg.min_patch]
     if len(keep) < cfg.min_patches:
         return None
-    points = cv2.findNonZero(np.isin(labels, keep).astype(np.uint8))
+    lut = np.zeros(count, dtype=np.uint8)
+    lut[keep] = 1
+    points = cv2.findNonZero(lut[labels])
     return cv2.convexHull(points) * step
 
 
@@ -68,18 +70,18 @@ def _blank(mask: np.ndarray, rects: list[list[int]]) -> None:
         mask[max(r.y, 0):r.y + r.h, max(r.x, 0):r.x + r.w] = 0
 
 
-def ground(screen: np.ndarray) -> np.ndarray:
+def ground(screen: np.ndarray, hsv: np.ndarray | None = None) -> np.ndarray:
     """Grass or dirt, per pixel."""
-    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
+    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV) if hsv is None else hsv
     h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
     grass = (h >= 22) & (h <= 58) & (s >= 90) & (v >= 90)
     dirt = (h >= 10) & (h < 22) & (s >= 80) & (v >= 80)
     return grass | dirt
 
 
-def open_ground(screen: np.ndarray, cfg: ZoneConfig) -> np.ndarray:
+def open_ground(screen: np.ndarray, cfg: ZoneConfig, hsv: np.ndarray | None = None) -> np.ndarray:
     """Share of non-ground pixels around each pixel (0 = all grass/dirt)."""
-    blocked = 1.0 - ground(screen).astype(np.float32)
+    blocked = 1.0 - ground(screen, hsv=hsv).astype(np.float32)
     k = cfg.ground_window
     return cv2.blur(blocked, (k, k))
 
@@ -115,14 +117,14 @@ CLUSTER_STEP = 2  # the clusters are found on every second pixel
 CLUSTER_OFFSET = 1.5  # the ring goes this many times ``offset_px`` out from the buildings
 
 
-def building_cluster(screen: np.ndarray, cfg: ZoneConfig) -> np.ndarray | None:
+def building_cluster(screen: np.ndarray, cfg: ZoneConfig, hsv: np.ndarray | None = None) -> np.ndarray | None:
     """Convex hull of the clusters of buildings, or ``None``.
 
     Buildings, walls and decorations are what isn't grass or dirt. Joined
     up, the base is the patches of them bigger than a tree or a rock that
     don't run off the screen (the forest round the map does). A small base
     can be in a few (its buildings, a Builder's Hut set apart)."""
-    blocked = ~ground(screen)
+    blocked = ~ground(screen, hsv=hsv)
     by_texture = float(blocked.mean()) > GROUND_UNKNOWN
     if by_texture:  # no grass to tell buildings by (city, stone): they're what's busy with edges
         blocked = texture(screen) > TEXTURE_BUSY
@@ -143,16 +145,19 @@ def building_cluster(screen: np.ndarray, cfg: ZoneConfig) -> np.ndarray | None:
     parts = [i for i in inner if stats[i, cv2.CC_STAT_AREA] >= CLUSTER_PART * h * h]
     if not parts:
         return None
-    hull = cv2.convexHull(cv2.findNonZero(np.isin(labels, parts).astype(np.uint8))) * CLUSTER_STEP
+    lut = np.zeros(count, dtype=np.uint8)
+    lut[parts] = 1
+    hull = cv2.convexHull(cv2.findNonZero(lut[labels])) * CLUSTER_STEP
     return hull if cv2.contourArea(hull) >= CLUSTER_MIN_SHARE * screen.shape[0] * screen.shape[1] else None
 
 
-def base_outline(screen: np.ndarray, cfg: ZoneConfig) -> tuple[np.ndarray, float] | None:
+def base_outline(screen: np.ndarray, cfg: ZoneConfig, hsv: np.ndarray | None = None) -> tuple[np.ndarray, float] | None:
     """The building area's hull and how far out (px on a screen 860 wide)
     the ring goes: the bright grass, or, where that is (nearly) the whole
     map, the cluster of buildings."""
-    hull = building_area(screen, cfg)
-    cluster = building_cluster(screen, cfg)
+    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV) if hsv is None else hsv
+    hull = building_area(screen, cfg, hsv=hsv)
+    cluster = building_cluster(screen, cfg, hsv=hsv)
     if cluster is not None and (hull is None or cv2.contourArea(cluster) < CLUSTER_GRASS_SHARE * cv2.contourArea(hull)):
         log.debug("Deploy zone: the bright grass is the whole map; going round the buildings")
         return cluster, cfg.offset_px * CLUSTER_OFFSET
@@ -162,8 +167,9 @@ def base_outline(screen: np.ndarray, cfg: ZoneConfig) -> tuple[np.ndarray, float
 def detect(screen: np.ndarray, cfg: ZoneConfig) -> RedLine | None:
     """The red line around the base on ``screen``: the ring troops can be
     dropped outside of. None when the base's buildings can't be found."""
-    blocked = open_ground(screen, cfg)
-    outline = base_outline(screen, cfg)
+    hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
+    blocked = open_ground(screen, cfg, hsv=hsv)
+    outline = base_outline(screen, cfg, hsv=hsv)
     if unknown_ground(blocked):
         # no grass: the busy blob cut loose from the scenery, where it is the
         # bigger (the cluster of buildings can miss part of a busy city's
@@ -219,7 +225,9 @@ def busy_base(screen: np.ndarray, cfg: ZoneConfig) -> np.ndarray | None:
         i = min(blobs, key=lambda i: np.hypot(centres[i][0] - mx, centres[i][1] - my))
         if _loose(stats[i], cw, ch):
             # the base can be in several dense parts (open ground between them): every loose one
-            blob = np.isin(labels, [j for j in blobs if _loose(stats[j], cw, ch)]).astype(np.uint8)
+            lut = np.zeros(count, dtype=np.uint8)
+            lut[[j for j in blobs if _loose(stats[j], cw, ch)]] = 1
+            blob = lut[labels]
             if worn:
                 blob = cv2.dilate(blob, square, iterations=worn) & dense
             hull = cv2.convexHull(cv2.findNonZero(blob)) * cell + cell // 2

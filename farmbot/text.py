@@ -198,6 +198,7 @@ class Font:
         if not glyphs:
             raise ValueError("font has no glyphs")
         self.glyphs = glyphs
+        self._table: tuple[list[int], np.ndarray, np.ndarray, np.ndarray, tuple[str, ...]] | None = None
 
     @classmethod
     def load(cls, directory: str | Path) -> Font:
@@ -212,20 +213,37 @@ class Font:
             glyphs.append(Glyph.from_mask(char, mask))
         return cls(glyphs)
 
+    def _compiled(self) -> tuple[list[int], np.ndarray, np.ndarray, np.ndarray, tuple[str, ...]]:
+        glyphs = self.glyphs
+        ids = [id(g) for g in glyphs]
+        table = self._table
+        if table is not None and table[0] == ids:
+            return table
+        shapes = np.stack([g.shape.ravel() for g in glyphs]).astype(np.float32)
+        aspects = np.array([g.aspect for g in glyphs], dtype=np.float64)
+        holes_arr = np.array([g.holes for g in glyphs], dtype=np.float64)
+        chars = tuple(g.char for g in glyphs)
+        table = (ids, shapes, aspects, holes_arr, chars)
+        self._table = table
+        return table
+
     def classify(self, mask: np.ndarray) -> tuple[str, float]:
         """The character ``mask`` looks most like, and how well (0 to 1)."""
+        if not self.glyphs:
+            return "?", -1.0
         probe = Glyph.from_mask("", mask)
-        best, best_score = "?", -1.0
-        for g in self.glyphs:
-            union = np.maximum(probe.shape, g.shape).sum()
-            iou = float(np.minimum(probe.shape, g.shape).sum() / union) if union else 0.0
-            # Squashed into the box, a "1" looks like a block, so a clearly
-            # different width counts against a match, and so does a
-            # different number of holes (9 vs 5, 8 vs 0).
-            score = iou - max(0.0, abs(probe.aspect - g.aspect) - 0.15) - 0.3 * abs(probe.holes - g.holes)
-            if score > best_score:
-                best, best_score = g.char, score
-        return best, best_score
+        _, shapes_flat, aspects, holes_arr, chars = self._compiled()
+        probe_flat = probe.shape.ravel()
+        inter = np.minimum(shapes_flat, probe_flat).sum(axis=1)
+        union = np.maximum(shapes_flat, probe_flat).sum(axis=1)
+        iou = np.where(union > 0, inter / np.where(union > 0, union, np.float32(1.0)), 0.0)
+        # Squashed into the box, a "1" looks like a block, so a clearly
+        # different width counts against a match, and so does a
+        # different number of holes (9 vs 5, 8 vs 0).
+        scores = iou - np.maximum(0.0, np.abs(probe.aspect - aspects) - 0.15) - 0.3 * np.abs(probe.holes - holes_arr)
+        i = int(np.argmax(scores))
+        best_score = float(scores[i])
+        return (chars[i], best_score) if best_score > -1.0 else ("?", -1.0)
 
     def read(self, screen: np.ndarray, region: Rect, style: TextStyle = TextStyle(), min_score: float = 0.45) -> str:
         """The text in ``region``: each character found, kept when it scores
