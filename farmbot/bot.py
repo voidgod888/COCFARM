@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import threading
+import time
 from collections import Counter
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone  # noqa: F401
@@ -68,6 +69,7 @@ UPDATE_LOOK = 10.0  # seconds of an unknown screen while loading before its word
 # started then is closed again: start it once Android has been up this long.
 BOOT_SETTLE = 20.0
 START_TRIES = 3  # starts of the game, if it closes while loading
+PROGRESS_CONFIRM_WAIT = 0.15  # seconds between frames to confirm a progress-base hit
 RECENTRE = True  # TEMPORARY: put the village back in the middle before map jobs (see Bot._centred)
 RECENTRE_RETIRE = 10  # rounds in a row the village came back centred by itself: then no longer looked at
 SETTLED_READ_WAIT = 10.0  # s at most for the resources to settle after the Star Bonus is claimed
@@ -291,6 +293,32 @@ class Bot(ScheduleMixin, ClanMixin, ClanGamesMixin, WarsMixin, BuilderBaseMixin)
         # more); a failed reading is tried again the next rounds, a few times.
         self._storage_max_reads: dict[str, tuple[date, int, bool]] = {}  # village -> (day, tries, read)
         self._storages_checked: dict[str, float] = {}  # village -> clock: measured last
+        if config.bot.error_replay and getattr(game, "recorder", None) is None:
+            from farmbot.replay import ReplayRecorder
+
+            game.recorder = ReplayRecorder(
+                max_seconds=config.bot.error_replay_seconds,
+                clock=getattr(game, "clock", time.monotonic),
+            )
+        if config.ml.ocr_model and getattr(game, "ocr_fallback", None) is None:
+            from farmbot import ml
+
+            try:
+                game.ocr_fallback = ml.get_ocr_model(config.ml.ocr_model, backend=config.ml.backend)
+            except Exception as exc:  # noqa: BLE001 - optional ML model never prevents startup
+                log.warning("Could not initialize ML OCR model %s: %s", config.ml.ocr_model, exc)
+        if config.ml.building_model and config.ml.building_classes and getattr(game, "building_detector", None) is None:
+            from farmbot import ml
+
+            try:
+                game.building_detector = ml.get_building_detector(
+                    config.ml.building_model,
+                    config.ml.building_classes,
+                    backend=config.ml.backend,
+                    conf_threshold=config.ml.building_confidence,
+                )
+            except Exception as exc:  # noqa: BLE001 - optional ML model never prevents startup
+                log.warning("Could not initialize ML building detector %s: %s", config.ml.building_model, exc)
 
     def check_account(self) -> bool:
         """With profiles on, after ``screens.settle``: if another account
@@ -369,6 +397,9 @@ class Bot(ScheduleMixin, ClanMixin, ClanGamesMixin, WarsMixin, BuilderBaseMixin)
         log line)."""
         log.debug("Status: %s", text)
         self._doing = text  # (for a failure's log line: what the bot was at)
+        recorder = getattr(self.game, "recorder", None)
+        if recorder is not None:
+            recorder.record_event("status", detail=text)
         if self._on_status:
             self._on_status(text)
 
@@ -377,6 +408,23 @@ class Bot(ScheduleMixin, ClanMixin, ClanGamesMixin, WarsMixin, BuilderBaseMixin)
         if self._on_base:
             self._on_base(loot, accepted)
 
+    def _progress_base(self):
+        """Two-frame confirmation for progress-base collector/wall-grid overrides."""
+        from farmbot import progressbase
+
+        first = self.game.screen
+        if first is None:
+            return None
+        first_score = progressbase.score(first)
+        if not first_score.hit:
+            return None
+        self.game.wait(PROGRESS_CONFIRM_WAIT, exact=True)
+        second = self.game.refresh()
+        second_score = progressbase.score(second)
+        if second_score.hit and first_score.consistent_with(second_score):
+            return second_score
+        return None
+
     def _loot_reach(self, loot: Loot) -> float | None:
         """How far out the scouted base's loot sits (``farmbot/basescore.py``)."""
         from farmbot import basescore, buildings
@@ -384,8 +432,13 @@ class Bot(ScheduleMixin, ClanMixin, ClanGamesMixin, WarsMixin, BuilderBaseMixin)
         screen = self.game.screen
         if screen is None:
             return None
-        found = basescore.reach(screen, self.config.zone,
-                                lambda: buildings.find(self.game.vision, screen, T.LOOT_BUILDINGS), loot)
+        detector = getattr(self.game, "building_detector", None)
+        found = basescore.reach(
+            screen,
+            self.config.zone,
+            lambda: buildings.find(self.game.vision, screen, T.LOOT_BUILDINGS, detector=detector),
+            loot,
+        )
         if found is None:
             log.info("Loot reach: the base's edge or its loot wasn't seen plainly; the minimums decide")
             return None
@@ -1974,7 +2027,9 @@ class Bot(ScheduleMixin, ClanMixin, ClanGamesMixin, WarsMixin, BuilderBaseMixin)
         seen = self.searched
         target = search.search(self.game, wants, cfg.regions, self._base_seen, zoom_out=self._left_zoomed_in,
                                look=self.game.uses("look_at_bases"), near=self.game.uses("near_misses"),
-                               judge=self._loot_reach)
+                               judge=self._loot_reach,
+                               progress_judge=self._progress_base if cfg.bot.progress_base_override else None,
+                               progress_base_share=cfg.bot.progress_base_share)
         self._left_zoomed_in = False
         self.game.ledger.begin("home", "battle")
         self.status("Attacking")
@@ -2115,6 +2170,11 @@ class Bot(ScheduleMixin, ClanMixin, ClanGamesMixin, WarsMixin, BuilderBaseMixin)
                 stale.unlink()
             imagefile.write(str(path), screen)
             log.info("Saved the screen to %s", path)
+            recorder = getattr(self.game, "recorder", None)
+            if recorder is not None:
+                bundle = recorder.save_bundle(path.parent, reason=self._doing, now_dt=self._now())
+                if bundle is not None:
+                    log.info("Saved error replay to %s", bundle)
         except OSError as exc:
             log.warning("Could not save %s: %s", path, exc)
 

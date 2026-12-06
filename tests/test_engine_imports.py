@@ -24,6 +24,7 @@ BLOCKED_OWN = ("gui", "gui_wake", "splash", "tour", "icons", "glyphs", "window",
 ENGINE = ["bot", "game", "screens", "vision", "text", "geometry", "redline", "deployzone", "lootspots", "armybar",
           "roles", "result", "starbonus", "bubbles", "basescore", "buildings", "plan", "config", "human", "timings",
           "friendly", "history", "accounts", "redact", "notify", "instances", "catalog", "townhall",
+          "progressbase", "ml", "replay",
           # the platform layer's interface, the clipboard and ADB: importable without Windows' modules
           "platform", "platform.base", "platform.win_clipboard", "device", "touch", "adb_server",
           # Engine runner (platform-neutral wiring and restart policy)

@@ -181,6 +181,18 @@ def _loot_number(game: Game, regions: RegionsConfig, name: str) -> int | None:
     yellow = read(YELLOW)
     if yellow is not None and (found is None or len(str(yellow)) > len(str(found))):
         return yellow
+    if found is None:
+        ocr = getattr(game, "ocr_fallback", None)
+        if ocr is not None:
+            try:
+                got = ocr.read_number(game.screen, region)
+            except Exception as exc:  # noqa: BLE001 - fallback OCR never breaks search
+                log.debug("ML OCR fallback failed for %s: %s", name, exc)
+                got = None
+            if got is not None and (most is None or got <= most):
+                return got
+            if got is not None:
+                log.debug("%s ML OCR read as %d: more than any base holds; not taken", name, got)
     return found
 
 
@@ -636,8 +648,12 @@ def same_base(before: np.ndarray | None, after: np.ndarray | None) -> bool:
 MAX_UNREADABLE = 3  # bases in a row whose loot can't be read before giving up
 
 
+ProgressJudge = Callable[[], object | None]
+
+
 def search(game: Game, criteria: SearchConfig, regions: RegionsConfig, on_base: BaseCallback | None = None,
-           zoom_out: bool = False, look: bool = False, near: bool = False, judge: ReachJudge | None = None) -> Loot:
+           zoom_out: bool = False, look: bool = False, near: bool = False, judge: ReachJudge | None = None,
+           progress_judge: ProgressJudge | None = None, progress_base_share: float = 0.5) -> Loot:
     """Press Next until a base meets ``criteria``; returns its loot.
     ``zoom_out``: the village was left zoomed in (on an upgrade), and the
     battle opens at its zoom: zoom out on the first base. ``look``: look at
@@ -645,6 +661,9 @@ def search(game: Game, criteria: SearchConfig, regions: RegionsConfig, on_base: 
     ``near``: "Imperfect choices": a base just under the minimums is
     sometimes attacked, one just over them sometimes passed over.
     ``judge``: how far out a base's loot sits, for ``min_loot_reach``.
+    ``progress_judge``: detects aligned collector / wall-grid progress bases
+    when ``bot.progress_base_override`` is enabled, down to
+    ``progress_base_share``.
 
     Must be called after :func:`start_search`. Raises :class:`SearchError`
     if the search gets stuck or exceeds ``criteria.max_searches``.
@@ -682,7 +701,7 @@ def search(game: Game, criteria: SearchConfig, regions: RegionsConfig, on_base: 
             if boost > 1:
                 log.info("Loot boost %dx on: each base is judged on its loot shown divided by %d", boost, boost)
         held = unboosted(loot, boost)
-        accepted = _judge(game, count, held, boost, wanted, near, judge)
+        accepted = _judge(game, count, held, boost, wanted, near, judge, progress_judge, progress_base_share)
         if on_base:
             on_base(held, accepted)
         look_at_base(game, held, wanted, accepted, look)
@@ -716,19 +735,35 @@ def _read_loot(game: Game, regions: RegionsConfig, zoomed: bool,
 
 
 def _judge(game: Game, count: int, held: Loot, boost: int, wanted: SearchConfig, near: bool,
-           judge: ReachJudge | None) -> bool:
+           judge: ReachJudge | None, progress_judge: ProgressJudge | None = None,
+           progress_base_share: float = 0.5) -> bool:
     """Whether to attack base ``count``, whose loot (boost taken off) is ``held``; logs the verdict."""
     accepted = is_worth_attacking(held, wanted)
     slip = near_miss(game.rng, held, wanted, accepted) if near else None
     if slip is not None:
         accepted = slip
+    progress_reason = ""
+    if (
+        not accepted
+        and progress_judge is not None
+        and is_worth_attacking(held, wanted.scaled(progress_base_share))
+    ):
+        try:
+            verdict = progress_judge()
+        except Exception as exc:  # noqa: BLE001 - a detector fault never stops the search
+            log.debug("Progress base check skipped: %s", exc)
+            verdict = None
+        if getattr(verdict, "hit", False):
+            accepted = True
+            progress_reason = f" (progress base: {verdict.reason})"
     deep = too_deep(judge, held, wanted) if accepted else None
     if deep is not None:
         accepted = False
-    log.info("Base %d: gold %s, elixir %s, dark %s%s%s%s%s", count, f"{held.gold:,}", f"{held.elixir:,}",
+    log.info("Base %d: gold %s, elixir %s, dark %s%s%s%s%s%s", count, f"{held.gold:,}", f"{held.elixir:,}",
              f"{held.dark:,}", f" ({boost}x shown)" if boost > 1 else "", "  → attack" if accepted else "",
              "" if slip is None else " (a little under the minimums: taken anyway)" if slip else
              " (meets the minimums, only just: passed over)",
+             progress_reason,
              "" if deep is None else f" (its loot sits deep, {deep:.0%} of the way out, under "
                                      f"{wanted.min_loot_reach:.0%}: passed over)")
     return accepted

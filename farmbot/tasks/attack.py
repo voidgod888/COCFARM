@@ -46,17 +46,34 @@ ABILITY_TAP_WAIT = 0.2  # after tapping a hero ability on its timer
 HURT_ABILITY_TAP_WAIT = 0.15  # after tapping a hurt hero's ability
 
 
+def _ml_deploy_zone(screen: np.ndarray, cfg: Config):
+    if not cfg.ml.deploy_zone_model:
+        return None
+    from farmbot import ml
+
+    try:
+        model = ml.get_deploy_zone_model(
+            cfg.ml.deploy_zone_model,
+            backend=cfg.ml.backend,
+            threshold=cfg.ml.deploy_zone_threshold,
+        )
+        return model.detect(screen, cfg.zone)
+    except Exception as exc:  # noqa: BLE001 - fallback gracefully to classical detectors
+        log.debug("ML deploy zone fallback failed: %s", exc)
+        return None
+
+
 def deploy_edges(game: Game, cfg: Config, war_map: bool = False) -> tuple[dict[str, list[Point]], Point | None]:
     """Points to drop troops on, per attacked side, and the base centre.
 
-    Tries the red line, then the ring around the building area (by its
-    grass or its cluster of buildings, then, on busy scenery, the busy blob
-    round the middle: :func:`deployzone.detect_busy`), and fills
-    any side still empty from the fixed ``deploy_lines``. ``war_map``: a
-    clan war base, whose ground ends at the line (rock and lava beyond
-    it): the line isn't judged by the ground around it there. Where each
-    side's points came from ("red line", "building ring" or "fixed line")
-    is kept in ``game.deploy_origins``.
+    Tries the red line, optional ML deploy-zone segmentation, then the ring
+    around the building area (by its grass or its cluster of buildings, then,
+    on busy scenery, the busy blob round the middle: :func:`deployzone.detect_busy`),
+    and fills any side still empty from the fixed ``deploy_lines``. ``war_map``:
+    a clan war base, whose ground ends at the line (rock and lava beyond it):
+    the line isn't judged by the ground around it there. Where each side's
+    points came from ("red line", "ml deploy zone", "building ring" or
+    "fixed line") is kept in ``game.deploy_origins``.
     """
     screen = game.refresh()
     sides = cfg.attack.sides
@@ -66,6 +83,7 @@ def deploy_edges(game: Game, cfg: Config, war_map: bool = False) -> tuple[dict[s
     outline: list[Point] = []  # the whole base's edge, as first found (see :func:`loot_front`)
     detectors = (
         ("red line", cfg.redline.enabled, lambda: rl.detect(screen, cfg.redline), cfg.redline.min_side_points),
+        ("ml deploy zone", bool(cfg.ml.deploy_zone_model), lambda: _ml_deploy_zone(screen, cfg), 1),
         ("building ring", cfg.zone.enabled, lambda: deployzone.detect(screen, cfg.zone), 1),
         # busy scenery round the map: the ring round the base's clutter, cut loose from it
         ("building ring", cfg.zone.enabled, lambda: deployzone.detect_busy(screen, cfg.zone), 1),
@@ -1946,10 +1964,11 @@ def read_army_and_base(game: Game, cfg: Config) -> BaseRead:
     kind = plan.army_kind(screen, units, pictures(T.AIR_CARDS), pictures(T.GROUND_CARDS), armybar.card_is)
     lures = pictures(T.LURE_CARDS)
     lure = next((c for c in cards if c.kind == "troop" and any(armybar.card_is(screen, c, p) for p in lures)), None)
-    castle = next(iter(buildings.find(game.vision, screen, T.CLAN_CASTLE)), None) if lure else None
+    detector = getattr(game, "building_detector", None)
+    castle = next(iter(buildings.find(game.vision, screen, T.CLAN_CASTLE, detector=detector)), None) if lure else None
     if lure is not None and castle is None:
         log.info("Lure troop brought, but the Clan Castle wasn't found: no lure this battle")
-    air = buildings.find(game.vision, screen, T.AIR_DEFENSE, buildings.AIR_DEFENSE_LIKENESS) if kind == "air" else []
+    air = buildings.find(game.vision, screen, T.AIR_DEFENSE, buildings.AIR_DEFENSE_LIKENESS, detector=detector) if kind == "air" else []
     if kind:
         log.info("The army is a%s %s army", "n" if kind == "air" else "", kind)
     return BaseRead(kind, lure if castle else None, castle, air)
@@ -1987,7 +2006,7 @@ def loot_front(game: Game, cfg: Config, edges: dict[str, list[Point]], target: L
     screen = game.screen if game.screen is not None else game.refresh()
     _keep_screen(LOOT_SCREENS, screen)  # (to cut loot building pictures from)
     outline = game.deploy_outline or [p for s in usable for p in edges[s]]  # (the whole base)
-    taught = buildings.find(game.vision, screen, T.LOOT_BUILDINGS)
+    taught = buildings.find(game.vision, screen, T.LOOT_BUILDINGS, detector=getattr(game, "building_detector", None))
     spots = lootspots.find(screen, outline, cfg.zone.exclude, taught)
     width = screen.shape[1]
     found = [at for at, _ in lootspots.heaps(spots, width, target)]
@@ -2110,7 +2129,11 @@ def _locate_battlefield(game: Game, cfg: Config, war_map: bool) -> tuple[dict[st
         # game missed, from a village left zoomed in on an upgrade).
         log.info("Deploy points: the base wasn't found; zooming out again")
         # Pinched for real: the view may only look like the last zoom-out's.
+        before = game.screen
         game.zoom_out(force=True)
+        after = game.screen
+        if before is not None and after is not None and after is not before and view_change(before, after) >= VIEW_STILL:
+            game.zoom_out(force=True)
         edges, center = deploy_edges(game, cfg, war_map)
         if center is None and getattr(game.device, "refocus_app", None) is not None and game.package:
             # Still not found: the pinches changed nothing, so the game most

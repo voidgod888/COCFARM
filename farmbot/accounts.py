@@ -46,7 +46,7 @@ NAME_ROOM = 12  # px either side of the name in its picture
 OCR_TIMEOUT = 30.0
 
 # Kept in the main settings file, shared by every profile.
-SHARED_SECTIONS = ("device", "regions", "notify", "profiles", "ai", "web")  # (this PC's: every account's)
+SHARED_SECTIONS = ("device", "regions", "notify", "profiles", "ai", "web", "ml")  # (this PC's: every account's)
 SHARED_BOT = ("theme", "language", "templates", "threshold", "update_repo", "check_updates")
 
 

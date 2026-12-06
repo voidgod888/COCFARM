@@ -31,17 +31,41 @@ AIR_DEFENSE_LIKENESS = 0.65
 APART = 0.6  # matches nearer than this share of the picture's size are the same building
 
 
-def find(vision: Vision, screen: np.ndarray, name: str, threshold: float = LIKENESS) -> list[Point]:
+ML_LABELS: dict[str, tuple[str, ...]] = {
+    "buildings/air_defense": ("air_defense", "air defense"),
+    "buildings/clan_castle": ("clan_castle", "clan castle"),
+    "buildings/loot": (
+        "gold_collector", "elixir_collector", "dark_elixir_drill",
+        "gold_storage", "elixir_storage", "dark_elixir_storage",
+        "loot", "collector", "storage",
+    ),
+}
+
+
+def find(vision: Vision, screen: np.ndarray, name: str, threshold: float = LIKENESS,
+         detector=None) -> list[Point]:
     """Where the building ``name`` (a picture folder) stands on ``screen``,
     one point per building, best match first. [] if none, or no picture."""
-    if screen is None or not vision.library.has(name):
+    if screen is None:
         return []
-    found: list[tuple[float, Point, int]] = []
-    for match in sorted(vision.find_all(screen, name, threshold), key=lambda m: -m.score):
-        reach = APART * max(match.w, match.h)
-        if all(abs(match.x - x) > reach or abs(match.y - y) > reach for _, (x, y), _ in found):
-            found.append((match.score, (match.x, match.y), max(match.w, match.h)))
+    found: list[tuple[float, Point]] = []
+    if vision.library.has(name):
+        for match in sorted(vision.find_all(screen, name, threshold), key=lambda m: -m.score):
+            reach = APART * max(match.w, match.h)
+            if all(abs(match.x - x) > reach or abs(match.y - y) > reach for _, (x, y) in found):
+                found.append((match.score, (match.x, match.y)))
+    if detector is not None:
+        wanted = {lbl.lower() for lbl in ML_LABELS.get(name, (name.split("/")[-1],))}
+        try:
+            dets = [d for d in detector.detect(screen) if d.label.lower() in wanted]
+        except Exception as exc:  # noqa: BLE001 - optional ML fallback never breaks battle flow
+            log.debug("ML building detector failed on %s: %s", name, exc)
+            dets = []
+        for det in dets:
+            reach = APART * max(det.w, det.h, 32)
+            if all(abs(det.x - x) > reach or abs(det.y - y) > reach for _, (x, y) in found):
+                found.append((det.score, (det.x, det.y)))
     if found:
         log.info("Found %d %s: %s", len(found), name.split("/")[-1].replace("_", " "),
-                 ", ".join(f"{p}" for _, p, _ in found))
-    return [p for _, p, _ in found]
+                 ", ".join(f"{p}" for _, p in found))
+    return [p for _, p in found]
