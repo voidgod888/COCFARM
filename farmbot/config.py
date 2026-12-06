@@ -750,6 +750,14 @@ class BotConfig:
     loop_delay: float = 3.0
     history: str = "attacks.csv"  # one line per attack; "" turns it off
     error_screens: str = "screens/errors"  # screenshot saved when a round fails; "" turns it off
+    # Rolling failure replay buffer (last error_replay_seconds saved alongside error screens).
+    error_replay: bool = False
+    error_replay_seconds: float = 30.0
+    # Progress-base override: accept bases below the full minimums (down to
+    # progress_base_share) when aligned collectors or dense isometric wall grids
+    # are confirmed across scouting frames (farmbot/progressbase.py).
+    progress_base_override: bool = False
+    progress_base_share: float = 0.5
     # Where COCFARM's updates come from (GitHub "owner/name"; "" = never look).
     update_repo: str = "BilinP/COCFARM"
     check_updates: bool = True  # look for a newer COCFARM by itself (at most once an hour)
@@ -1002,6 +1010,19 @@ class ProfilesConfig:
 
 
 @dataclass
+class MLConfig:
+    """Optional ONNXRuntime vision and OCR models (``farmbot/ml.py``)."""
+
+    backend: str = "auto"  # "auto", "cpu", or "gpu"
+    deploy_zone_model: str = ""
+    deploy_zone_threshold: float = 0.5
+    building_model: str = ""
+    building_classes: list[str] = field(default_factory=list)
+    building_confidence: float = 0.35
+    ocr_model: str = ""
+
+
+@dataclass
 class Config:
     device: DeviceConfig = field(default_factory=DeviceConfig)
     regions: RegionsConfig = field(default_factory=RegionsConfig)
@@ -1020,6 +1041,7 @@ class Config:
     notify: NotifyConfig = field(default_factory=NotifyConfig)
     ai: AIConfig = field(default_factory=AIConfig)
     web: WebConfig = field(default_factory=WebConfig)
+    ml: MLConfig = field(default_factory=MLConfig)
     bot: BotConfig = field(default_factory=BotConfig)
     walls: WallsConfig = field(default_factory=WallsConfig)
     upgrade: UpgradeConfig = field(default_factory=UpgradeConfig)
@@ -1036,6 +1058,8 @@ class Config:
             raise ValueError("attack.sides needs at least one side")
         if self.search.settle_reads < 2:
             raise ValueError("search.settle_reads needs at least 2 (two readings must agree)")
+        if not 0.0 <= self.bot.progress_base_share <= 1.0:
+            raise ValueError("bot.progress_base_share must be between 0.0 and 1.0")
         if self.device.mode not in EMULATORS + ("manual",):
             raise ValueError('device.mode must be "bluestacks", "ldplayer", "mumu" or "manual"')
         bad_kinds = [k for k in self.bot.stop_when_full if k not in RESOURCES]
@@ -1047,6 +1071,14 @@ class Config:
             raise ValueError('bot.mode "auto" needs bot.stop_when_full: the storages that trigger the switch')
         if self.bot.auto_first not in ("home", "builder"):
             raise ValueError('bot.auto_first must be "home" or "builder"')
+        if not 5.0 <= self.bot.error_replay_seconds <= 120.0:
+            raise ValueError("bot.error_replay_seconds must be between 5 and 120 seconds")
+        if self.ml.backend not in ("auto", "cpu", "gpu"):
+            raise ValueError('ml.backend must be "auto", "cpu" or "gpu"')
+        if not 0.0 < self.ml.deploy_zone_threshold < 1.0:
+            raise ValueError("ml.deploy_zone_threshold must be between 0.0 and 1.0")
+        if not 0.0 < self.ml.building_confidence < 1.0:
+            raise ValueError("ml.building_confidence must be between 0.0 and 1.0")
         if self.bot.theme not in THEMES:
             raise ValueError(f"bot.theme must be one of {THEMES}")
         if not re.fullmatch(r"[a-z]{2,3}(-[A-Za-z]{2,4})?", self.bot.language):

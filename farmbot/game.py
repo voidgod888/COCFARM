@@ -625,6 +625,10 @@ class Game:
         # Build list rows (resource, price) that wouldn't upgrade (no window,
         # a locked Town Hall), and until when (clock) they're passed over.
         self.unupgradable: dict[tuple, float] = {}  # (resource, price, look) -> until
+        # Optional runtime extensions attached by Bot (replay buffer and ONNX fallbacks).
+        self.recorder = None
+        self.ocr_fallback = None
+        self.building_detector = None
 
     # -- timing ---------------------------------------------------------
     def uses(self, habit: str) -> bool:
@@ -670,6 +674,8 @@ class Game:
         self.vision.window_scale = self.window_scale or round(1 / ui, 2)
         self.scale = h * ui / self.reference_height if self.reference_height else 1.0
         self.screen = normalize(self.raw, self.reference_height, ui)
+        if self.recorder is not None:
+            self.recorder.record_frame(self.screen)
         return self.screen
 
     def _calibrate(self, name: str) -> bool:
@@ -889,6 +895,8 @@ class Game:
         if jitter:
             dx, dy = self._offset(jitter, spread)
             x, y = x + dx, y + dy
+        if self.recorder is not None:
+            self.recorder.record_event("tap", point=(x, y))
         x, y = round(x * self.scale), round(y * self.scale)
         press = getattr(self.device, "press", None)
         if self.uses("tap_hold") and press is not None:
@@ -909,7 +917,10 @@ class Game:
             raise Stopped
         self.check_in_front()
         dx, dy = self._offset(3, self.uses("tap_spread"))
-        press(round((x + dx) * self.scale), round((y + dy) * self.scale), int(ms))
+        rx, ry = x + dx, y + dy
+        if self.recorder is not None:
+            self.recorder.record_event("hold", point=(rx, ry), detail=f"{ms}ms")
+        press(round(rx * self.scale), round(ry * self.scale), int(ms))
         self.screen = None
         return True
 
@@ -927,6 +938,8 @@ class Game:
         path = human.slide_path([(x + dx, y + dy) for x, y in points], int(ms))
         if not drag([(round(x * self.scale), round(y * self.scale)) for x, y in path], int(ms)):
             return False
+        if self.recorder is not None:
+            self.recorder.record_event("slide", points=path, detail=f"{ms}ms")
         self.screen = None
         return True
 
@@ -944,13 +957,17 @@ class Game:
         if self.stop_event.is_set():
             raise Stopped
         self.check_in_front()
+        ref_points: list[tuple[int, int]] = []
         scaled = []
         spread = self.uses("tap_spread")
         for x, y in points:
             if jitter:
                 dx, dy = self._offset(jitter, spread)
                 x, y = x + dx, y + dy
+            ref_points.append((x, y))
             scaled.append((round(x * self.scale), round(y * self.scale)))
+        if self.recorder is not None and ref_points:
+            self.recorder.record_event("tap_many", points=ref_points)
         burst = getattr(self.device, "tap_many", None)
         if burst is not None:
             burst(scaled, pause)
@@ -985,6 +1002,8 @@ class Game:
         if pinch is None:
             return False
         self.check_in_front()
+        if self.recorder is not None:
+            self.recorder.record_event("zoom_out", detail="force" if force else ("quick" if quick else ""))
         can = pinch
 
         def pinch(**kw) -> bool:
