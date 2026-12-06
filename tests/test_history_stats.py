@@ -78,3 +78,71 @@ def test_each_account_is_set_beside_the_others(tmp_path):
     assert [(s.account, s.summary.attacks) for s in standings] == [("Ava", 2), ("Max", 1)]
     ava = standings[0].summary
     assert ava.stars == 2 and ava.wins == 2 and ava.losses == 0
+
+
+def test_star_distribution_and_daily_series_and_efficiency():
+    from datetime import date
+
+    assert history.star_distribution([]) == {0: 0, 1: 0, 2: 0, 3: 0}
+    assert history.daily_series([], days=0) == []
+
+    empty_eff = history.efficiency([])
+    assert empty_eff["attacks"] == 0
+    assert empty_eff["win_rate"] is None
+    assert empty_eff["gold_per_search"] is None
+    assert empty_eff["per_hour_gold"] is None
+
+    r1 = history.Row(datetime(2026, 6, 1, 10, 0), Loot(1000, 1000, 100), Loot(600, 400, 20), searches=2, stars=3, damage=100, account="A")
+    r2 = history.Row(datetime(2026, 6, 1, 10, 20), Loot(1000, 1000, 100), Loot(300, 200, 10), searches=4, stars=0, damage=40, account="A")
+    r3 = history.Row(datetime(2026, 6, 3, 12, 0), Loot(500, 500, 50), None, searches=None, stars=None, damage=None, account="A")
+    rows = [r1, r2, r3]
+
+    assert history.star_distribution(rows) == {0: 1, 1: 0, 2: 0, 3: 1}
+    series = history.daily_series(rows, days=3, today=date(2026, 6, 3))
+    assert [d["date"] for d in series] == ["2026-06-01", "2026-06-02", "2026-06-03"]
+    assert series[0]["attacks"] == 2 and series[0]["gold"] == 900 and series[0]["elixir"] == 600 and series[0]["dark"] == 30
+    assert series[1]["attacks"] == 0 and series[1]["gold"] == 0
+    assert series[2]["attacks"] == 1 and series[2]["gold"] == 0
+
+    eff = history.efficiency(rows)
+    assert eff["attacks"] == 3 and eff["wins"] == 1 and eff["losses"] == 1
+    assert eff["gold_per_search"] == round(900 / 6)
+    assert eff["elixir_per_search"] == round(600 / 6)
+    assert eff["dark_per_search"] == round(30 / 6)
+    assert eff["avg_gold"] == 450 and eff["per_hour_gold"] is not None
+
+
+def test_concurrent_read_all_and_atomic_header_upgrade(tmp_path):
+    import csv
+    import threading
+
+    path = tmp_path / "attacks.csv"
+    old_cols = history.COLUMNS[:-2]
+    with path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(old_cols)
+        w.writerow(["2026-06-01T10:00:00", "100", "200", "10", "50", "60", "5", "40", "50", "2", "3"][:len(old_cols)])
+
+    history.append(path, record(15, stars=2, damage=75, searches=4))
+    with path.open(newline="", encoding="utf-8") as f:
+        header = next(csv.reader(f))
+    assert header == history.COLUMNS
+    # Atomic replace must leave no stray temporary files behind.
+    assert [p.name for p in tmp_path.iterdir()] == ["attacks.csv"]
+
+    errors: list[BaseException] = []
+
+    def reader() -> None:
+        try:
+            for _ in range(10):
+                got = history.read_all(path)
+                assert len(got) == 2
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert not errors

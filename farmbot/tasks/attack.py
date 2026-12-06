@@ -30,6 +30,21 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# Timings, in seconds.
+COUNT_SETTLE_POLL = 0.25  # between looks while a card's remaining count catches up
+STOP_GAME_WAIT = 3  # after closing the game to leave a battle without Return Home/Okay
+END_CONFIRM_BEAT = 0.5  # pause after tapping End Battle before confirming Surrender
+END_OK_TIMEOUT = 5  # for Surrender's Okay button to appear
+RESULT_INITIAL_WAIT = 1.0  # before checking for the battle result screen
+RECONNECT_SETTLE = 2.0  # after tapping Try Again on Connection lost
+RESULT_POLL = 1.0  # between looks while waiting for the result screen
+RETURN_GONE_POLL = 0.5  # between looks after tapping Return Home
+RESULT_READ_POLL = 0.6  # between readings while the result stars and damage count up
+BAR_SCROLL_WAIT = 0.8  # after swiping the troop bar to settle
+INTO_BATTLE_POLL = 1.0  # between looks while entering a war or ranked battle
+ABILITY_TAP_WAIT = 0.2  # after tapping a hero ability on its timer
+HURT_ABILITY_TAP_WAIT = 0.15  # after tapping a hurt hero's ability
+
 
 def deploy_edges(game: Game, cfg: Config, war_map: bool = False) -> tuple[dict[str, list[Point]], Point | None]:
     """Points to drop troops on, per attacked side, and the base centre.
@@ -658,7 +673,7 @@ def _settled_count(game: Game, card: Card, cfg: Config) -> int | None:
     can't be read."""
     first = read_count(game, card, cfg)
     for _ in range(3):
-        game.wait(0.25, exact=True)
+        game.wait(COUNT_SETTLE_POLL, exact=True)
         game.refresh()
         now = read_count(game, card, cfg)
         if now == first:
@@ -1598,21 +1613,8 @@ def finish_battle(game: Game, cfg: Config, target: Loot | None = None,
                       "%d%% of the loot taken" % (share * 100) if enough else
                       ("no loot or damage gained for %ds" if font is not None else "no loot gained for %ds") % no_loot
                       if stalled else "time limit")
-            log.info("Ending battle: %s%s", reason,
-                     " (to keep attacking, turn off Attacking → End battle when storages are full)" if full else "")
-            if stalled:
-                game.note("end_spread", human.end_wait_extra(acfg.no_loot_seconds), no_loot - acfg.no_loot_seconds)
-            if not can_return:
-                # Without the Return Home / Okay pictures, closing the game is
-                # the way out: the attack ends with what it has already won,
-                # and the next round starts the game again at home.
-                log.info("Closing the game to leave the battle (add the Return Home and Okay pictures to skip this)")
-                game.device.stop_app(cfg.device.package)
-                game.wait(3)
+            if _end_battle_now(game, cfg, acfg, reason, can_return, full, stalled, no_loot):
                 return
-            game.click(T.END_BATTLE)
-            _beat(game, cfg, 0.5)  # a moment to read the question
-            game.click_when_visible(T.SURRENDER_OK, timeout=5)
             break
         if font is not None:
             game.wait(LEAGUE_LOOK, exact=True)  # (at 4x, 70% can come in a few seconds)
@@ -1624,7 +1626,7 @@ def finish_battle(game: Game, cfg: Config, target: Loot | None = None,
     taken = taken_share(target, last_loot, cfg) if target and last_loot else None
     if taken is not None:
         log.info("Took %d%% of the base's loot", taken * 100)
-    game.wait(1.0)
+    game.wait(RESULT_INITIAL_WAIT)
     if not game.find(T.RETURN_HOME) and not _wait_for_result(game, RESULT_TIMEOUT):
         _keep_result_screen(game)
         raise ResultNotFound(f"result screen not detected: return-home button never appeared {RESULT_TIMEOUT}s "
@@ -1645,6 +1647,28 @@ def finish_battle(game: Game, cfg: Config, target: Loot | None = None,
         game.games_note = clan_games.catch_note(game)
     open_event_chests(game)
     return taken
+
+
+def _end_battle_now(game: Game, cfg: Config, acfg: AttackConfig, reason: str, can_return: bool,
+                    full: bool, stalled: bool, no_loot: float) -> bool:
+    """Leave the battle early (closing the game if no Return Home/Okay templates exist).
+    Returns True if the game was stopped directly (caller should return immediately)."""
+    log.info("Ending battle: %s%s", reason,
+             " (to keep attacking, turn off Attacking → End battle when storages are full)" if full else "")
+    if stalled:
+        game.note("end_spread", human.end_wait_extra(acfg.no_loot_seconds), no_loot - acfg.no_loot_seconds)
+    if not can_return:
+        # Without the Return Home / Okay pictures, closing the game is
+        # the way out: the attack ends with what it has already won,
+        # and the next round starts the game again at home.
+        log.info("Closing the game to leave the battle (add the Return Home and Okay pictures to skip this)")
+        game.device.stop_app(cfg.device.package)
+        game.wait(STOP_GAME_WAIT)
+        return True
+    game.click(T.END_BATTLE)
+    _beat(game, cfg, END_CONFIRM_BEAT)  # a moment to read the question
+    game.click_when_visible(T.SURRENDER_OK, timeout=END_OK_TIMEOUT)
+    return False
 
 
 class ResultNotFound(RuntimeError):
@@ -1686,18 +1710,18 @@ def _wait_for_result(game: Game, timeout: float) -> bool:
             game.click(T.TRY_AGAIN)
             reconnected = True
             deadline = max(deadline, game.clock() + RECONNECT_WAIT)
-            game.wait(2.0, exact=True)
+            game.wait(RECONNECT_SETTLE, exact=True)
             continue
         if reconnected and ended_again < END_AGAIN_TRIES and game.has(T.END_BATTLE) and game.find(T.END_BATTLE):
             log.info("The battle is still on after the reconnect: ending it again")
             ended_again += 1
             game.click(T.END_BATTLE)
-            game.click_when_visible(T.SURRENDER_OK, timeout=5)
+            game.click_when_visible(T.SURRENDER_OK, timeout=END_OK_TIMEOUT)
             deadline = max(deadline, game.clock() + RECONNECT_WAIT)
             continue
         if game.clock() >= deadline:
             return False
-        game.wait(1.0, exact=True)
+        game.wait(RESULT_POLL, exact=True)
 
 
 RETURN_TRIES = 3
@@ -1721,7 +1745,7 @@ def _gone(game: Game) -> bool:
     """Return Home went away within a few seconds of a tap."""
     deadline = game.clock() + 4
     while game.clock() < deadline:
-        game.wait(0.5, exact=True)
+        game.wait(RETURN_GONE_POLL, exact=True)
         game.refresh()
         if not game.find(T.RETURN_HOME):
             return True
@@ -1738,7 +1762,7 @@ def _steady_result(game: Game, font, shift: result.Shift, fresh: bool) -> result
     for attempt in range(RESULT_READS):
         if attempt or not fresh:
             if attempt:
-                game.wait(0.6, exact=True)
+                game.wait(RESULT_READ_POLL, exact=True)
             game.refresh()
         now = result.read(game.screen, font, shift)
         if now == last and (now is None or now.damage is not None):
@@ -1755,7 +1779,8 @@ def read_result(game: Game) -> result.Result | None:
     label is."""
     try:
         font = game.vision.font(T.LOOT_FONT)
-    except Exception:  # noqa: BLE001 (no font: the stars alone)
+    except Exception as exc:  # noqa: BLE001 (no font: the stars alone)
+        log.debug("Result: couldn't load %s (%s); reading stars alone", T.LOOT_FONT, exc)
         font = None
     found = _steady_result(game, font, (0, 0), fresh=True)
     if found is None or (font is not None and found.damage is None):
@@ -1826,7 +1851,7 @@ def scroll_bar(game: Game, cfg: Config, forward: bool = True) -> bool:
         game.swipe(int(w * 0.85), y, int(w * 0.25), y, 400)
     else:
         game.swipe(int(w * 0.17), y, int(w * 0.93), y, 400)
-    game.wait(0.8)
+    game.wait(BAR_SCROLL_WAIT)
     return bar_scrolled(before, _bar_strip(game, cfg))
 
 
@@ -2013,7 +2038,7 @@ def into_battle(game: Game, timeout: float, who: str) -> bool:
     battle's End Battle shows. ``who``: "War" or "Ranked", for the log."""
     deadline = game.clock() + timeout
     while game.clock() < deadline:
-        game.wait(1.0, exact=True)
+        game.wait(INTO_BATTLE_POLL, exact=True)
         game.refresh()
         if game.find(T.WAR_CONFIRM_TITLE):
             # Only its own green Attack!: a tap beside the question closes it.
@@ -2071,34 +2096,8 @@ def mend_slid_pinch(game: Game) -> bool:
     return True
 
 
-def attack(game: Game, cfg: Config, target: Loot | None = None, room: dict[str, int] | None = None,
-           for_stars: bool = False, war_map: bool = False, village: Village | None = None) -> float | None:
-    """Attack the base on screen; ``target`` is its loot as scouted, and
-    ``room`` what the storages still hold (the battle ends once that's taken).
-    Returns the share of it taken, when the loot could be read.
-    ``for_stars``: a ranked or war battle, fought for stars and percentage:
-    it is never ended early over loot (see :func:`finish_battle`).
-    ``war_map``: the base is on the clan war map (see :func:`deploy_edges`).
-    ``village``: the account's village export already kept, if any (a hero
-    walk goes by its Rocket Spear's level).
-
-    The bar goes troops, siege machines, heroes, spells. When it holds more
-    than fits on the screen, it's deployed a screenful at a time, in that
-    order, scrolling on until its end."""
-    league = cfg.attack.league_bonus and not for_stars
-    if league:
-        cfg = league_settings(cfg)
-        log.info("League bonus farming: the whole army down at once, leaving at %d%% damage",
-                 cfg.attack.league_bonus_damage * 100)
-    acfg = cfg.attack
-    game.star_plan = {"times": {"start": game.clock()}} if for_stars else {}
-    game.later_spells = []
-    by_role = acfg.unit_roles and not league  # (league: the whole army at once, biggest card first)
-    known = roles.pictures(game.vision.library) if by_role else {}
-    if by_role and not known:
-        log.warning("Troops and spells by role: no card pictures in templates/%s; the bar plays as it is",
-                    roles.UNIT_DIR)
-    game.look_around()  # "Look around before deploying": before the view is measured
+def _locate_battlefield(game: Game, cfg: Config, war_map: bool) -> tuple[dict[str, list[Point]], Point | None]:
+    """Zoom out on the battlefield and locate deploy edges and base center."""
     # The game centres a battle's view by itself, at the village's zoom: a
     # zoom-out is all it needs.
     game.zoom_out()
@@ -2122,6 +2121,20 @@ def attack(game: Game, cfg: Config, target: Loot | None = None, room: dict[str, 
         if center is None:
             log.warning("Deploy points: the base still wasn't found after zooming out (the view may be zoomed "
                         "in); dropping troops on the fixed lines")
+    return edges, center
+
+
+def _select_attack_front(
+    game: Game,
+    cfg: Config,
+    edges: dict[str, list[Point]],
+    center: Point | None,
+    target: Loot | None,
+    for_stars: bool,
+) -> tuple[list[str], dict[str, list[Point]], BaseRead, list[str] | None, bool, bool, bool, bool,
+           tuple[Point, Point] | None]:
+    """Choose attacked sides, per-side edges, Earthquake/hero-walk lead, and funnel ends."""
+    acfg = cfg.attack
     sides = acfg.sides
     # Fought for stars: the whole army in from one side (or corner), the rest kept as spares,
     # facing what the bot knows of the base (the Clan Castle to lure, an air army's Air Defenses).
@@ -2175,6 +2188,41 @@ def attack(game: Game, cfg: Config, target: Loot | None = None, room: dict[str, 
         middle_in = plan.push_spot(troop_edges, center, sides, 0.0)
         troop_edges = {**troop_edges, **{s: tight_front(troop_edges[s], middle_in, game.size[0])
                                          for s in sides if troop_edges.get(s)}}
+    return list(sides), troop_edges, read, focus, toward_loot, by_base, quakes_first, walking, ends
+
+
+def attack(game: Game, cfg: Config, target: Loot | None = None, room: dict[str, int] | None = None,
+           for_stars: bool = False, war_map: bool = False, village: Village | None = None) -> float | None:
+    """Attack the base on screen; ``target`` is its loot as scouted, and
+    ``room`` what the storages still hold (the battle ends once that's taken).
+    Returns the share of it taken, when the loot could be read.
+    ``for_stars``: a ranked or war battle, fought for stars and percentage:
+    it is never ended early over loot (see :func:`finish_battle`).
+    ``war_map``: the base is on the clan war map (see :func:`deploy_edges`).
+    ``village``: the account's village export already kept, if any (a hero
+    walk goes by its Rocket Spear's level).
+
+    The bar goes troops, siege machines, heroes, spells. When it holds more
+    than fits on the screen, it's deployed a screenful at a time, in that
+    order, scrolling on until its end."""
+    league = cfg.attack.league_bonus and not for_stars
+    if league:
+        cfg = league_settings(cfg)
+        log.info("League bonus farming: the whole army down at once, leaving at %d%% damage",
+                 cfg.attack.league_bonus_damage * 100)
+    acfg = cfg.attack
+    game.star_plan = {"times": {"start": game.clock()}} if for_stars else {}
+    game.later_spells = []
+    by_role = acfg.unit_roles and not league  # (league: the whole army at once, biggest card first)
+    known = roles.pictures(game.vision.library) if by_role else {}
+    if by_role and not known:
+        log.warning("Troops and spells by role: no card pictures in templates/%s; the bar plays as it is",
+                    roles.UNIT_DIR)
+    game.look_around()  # "Look around before deploying": before the view is measured
+    edges, center = _locate_battlefield(game, cfg, war_map)
+    sides, troop_edges, read, focus, toward_loot, by_base, quakes_first, walking, ends = _select_attack_front(
+        game, cfg, edges, center, target, for_stars,
+    )
     spare = [s for s in acfg.sides if s not in sides]  # brought in if the ones picked are refused
     edge_points = cycle_points(troop_edges, sides, game.rng, _rhythm(cfg), spare)
     fixed_points = cycle_points(fixed_lines(game.size[0], cfg), sides, game.rng, _rhythm(cfg), spare)
@@ -2310,6 +2358,8 @@ def attack(game: Game, cfg: Config, target: Loot | None = None, room: dict[str, 
 
         walked: list[Card] = []  # the walker: out already, her ability still to fire (if it didn't on the walk)
         if walking and page == 0:
+            from farmbot.tasks import walk as hero_walk
+
             went = hero_walk.walk(game, cfg, abilities_to_fire(singles), troops,
                                   [c for c in cards if c.kind == "spell"], counts,
                                   troop_edges, sides, fixed_points, spear=hero_walk.spear_level(village))
@@ -2503,7 +2553,7 @@ def fire_abilities_on_time(game: Game, cards: list[Card], cfg: Config, since: fl
         if wait > 0:
             game.wait(wait, exact=True)  # (to the moment: the battle goes on meanwhile)
         game.tap(*card.center)
-        game.wait(0.2)
+        game.wait(ABILITY_TAP_WAIT)
 
 
 def fire_abilities_when_hurt(game: Game, cards: list[Card], cfg: Config, since: float | None = None) -> None:
@@ -2543,7 +2593,7 @@ def fire_abilities_when_hurt(game: Game, cards: list[Card], cfg: Config, since: 
                 if on and not late and health is not None:
                     game.wait(human.reaction(game.rng), exact=True)  # seen, then tapped
                 game.tap(*card.center)
-                game.wait(0.15)
+                game.wait(HURT_ABILITY_TAP_WAIT)
                 waiting.remove(card)
                 log.info("Ability at x=%d: %s", card.left, "time's up" if late else
                          "health gone" if gone else "no bar seen, on the timer" if unread

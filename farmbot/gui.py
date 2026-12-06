@@ -2962,30 +2962,17 @@ class FarmRow(SimpleCardWidget):
             self.hub.remove_farm(self.n)
 
 
-RESTART_WAITS = (10 * 60, 20 * 60, 40 * 60)  # seconds before a stopped farm starts again: 1st, 2nd, 3rd time
-RESTARTS_MOST = len(RESTART_WAITS)  # restarts in RESTART_WINDOW; more, and it stays stopped
-RESTART_WINDOW = 2 * 3600
+from farmbot.engine.runner import (
+    RESTARTS_MOST,
+    RESTART_WAITS,
+    RESTART_WINDOW,
+    build_bot,
+    build_game,
+    restart_wait,
+)
+
+# Kept here as literals so packaging/locales.py keeps the existing i18n keys.
 NEEDS_YOU = ("another COCFARM window", "was not found", "has no instance", "is not running. Start it")
-
-
-def restart_wait(exc: Exception, restarts: list[float], now: float) -> float | None:
-    """How long before a farm stopped by ``exc`` starts again by itself, or
-    None to leave it stopped: what restarting can't fix (no login, no game, another
-    farm on the account, a maintenance break that never ended), or too many
-    restarts lately (``restarts``: when the earlier ones were)."""
-    from farmbot import bot, screens
-    from farmbot.device import GameNotInstalled
-
-    if isinstance(exc, (screens.NotLoggedIn, screens.MaintenanceBreak, bot.SameAccount, GameNotInstalled)):
-        return None
-    # What needs you: another COCFARM on it, an emulator or instance missing,
-    # or one COCFARM may not start (Open the emulator automatically is off).
-    if any(words in str(exc) for words in NEEDS_YOU):
-        return None
-    recent = [t for t in restarts if now - t < RESTART_WINDOW]
-    if len(recent) >= RESTARTS_MOST:
-        return None
-    return RESTART_WAITS[len(recent)]
 
 
 class SpareRow(SimpleCardWidget):
@@ -7485,7 +7472,10 @@ class FarmbotWindow(FluentWindow):
                    "dark": f"{r.gained.dark:+,}" if r.gained else "",
                    "stars": "" if r.stars is None else f"{r.stars}★"} for r in reversed(rows[-15:])]
         return {"version": __version__, "updated": f"{datetime.now():%H:%M:%S}", "farms": farms, "tiles": tiles,
-                "accounts": compared, "recent": latest}
+                "accounts": compared, "recent": latest,
+                "daily": history.daily_series(recent, days=7, today=today),
+                "stars": history.star_distribution(recent),
+                "summary": history.efficiency(recent)}
 
     def _check_for_update(self, force: bool = False) -> None:
         """Ask GitHub for a newer COCFARM in the background (see farmbot/update.py
@@ -8432,13 +8422,9 @@ class FarmbotWindow(FluentWindow):
         go.clicked.connect(lambda: (self.show_page("Advanced", "pictures"), bar.close()))
 
     def _run_bot(self, stop_event: threading.Event) -> None:
-        from farmbot.bot import Bot
         from farmbot.bluestacks import (close_emulator, emulator_closed, no_unowned_players,
                                        open_device_retrying, restart_emulator)
         from farmbot.platform import open_device
-        from farmbot.game import Game
-        from farmbot.vision import TemplateLibrary, Vision
-
         from farmbot.game import Stopped
 
         from farmbot import claims
@@ -8541,25 +8527,24 @@ class FarmbotWindow(FluentWindow):
             self.events.put(("status", "Connecting to the device…"))
             device = connect()
             instances.connected.add(self.farm)
-            vision = Vision(TemplateLibrary(self.config.bot.templates), self.config.bot.threshold)
-            game = Game(device, vision, stop_event=stop_event, ui_scale=self.config.device.ui_scale,
-                        window_scale=self.config.device.window_scale,
-                        picture_scales=self.config.device.picture_scales)
-            bot = Bot(game, self.config,
-                      on_status=lambda s: self.events.put(("status", s)),
-                      on_base=lambda loot, ok: self.events.put(("base", (loot, ok, game.screen))),
-                      on_resources=lambda loot: self.events.put(("resources", loot)),
-                      on_suggestion=lambda found: self.events.put(("ai_suggestion", found)),
-                      on_attack=lambda record: self.events.put(("attack", record)),
-                      on_builder=lambda battle: self.events.put(("builder", battle)),
-                      on_storage_max=lambda village, maxes: self.events.put(("storage_max", (village, maxes))),
-                      on_account=self._account_from_bot,
-                      on_village=lambda name, v: self.events.put(("village", (name, v))),
-                      village_path=self.village_file,
-                      pause_event=self.pause_event,
-                      reopen_device=(lambda: connect(restart=True)) if device_cfg.mode in EMULATORS else None,
-                      schedule_wake=wakeup.schedule if wakes else None,
-                      hand_off=lambda seconds: hand_off(bot, seconds))
+            game = build_game(device, self.config, stop_event=stop_event)
+            bot = build_bot(
+                device, self.config, game=game,
+                on_status=lambda s: self.events.put(("status", s)),
+                on_base=lambda loot, ok: self.events.put(("base", (loot, ok, game.screen))),
+                on_resources=lambda loot: self.events.put(("resources", loot)),
+                on_suggestion=lambda found: self.events.put(("ai_suggestion", found)),
+                on_attack=lambda record: self.events.put(("attack", record)),
+                on_builder=lambda battle: self.events.put(("builder", battle)),
+                on_storage_max=lambda village, maxes: self.events.put(("storage_max", (village, maxes))),
+                on_account=self._account_from_bot,
+                on_village=lambda name, v: self.events.put(("village", (name, v))),
+                village_path=self.village_file,
+                pause_event=self.pause_event,
+                reopen_device=(lambda: connect(restart=True)) if device_cfg.mode in EMULATORS else None,
+                schedule_wake=wakeup.schedule if wakes else None,
+                hand_off=lambda seconds: hand_off(bot, seconds),
+            )
             bot.run()
             if bot.left_until is not None:
                 self.events.put(("left", bot.left_until))

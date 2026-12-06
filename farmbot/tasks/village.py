@@ -17,8 +17,8 @@ from farmbot.game import Game, Stopped, T, view_scale, view_shift
 from farmbot.geometry import Rect
 from farmbot.tasks.build_list import (LIST_BOTTOM_FROM_BOTTOM, LIST_PAGE, LIST_STEP, LIST_SWIPE_FROM_BOTTOM,
                                       LIST_SWIPE_X, LIST_TOP, MAX_SORTED_SCROLLS, SLOW_SWIPE_MS,
-                                      asks_for_gems, free_builders, green_confirm, list_still, open_tab, set_filter,
-                                      shows_gems)
+                                      asks_for_gems, confirm_wall_window, free_builders, green_confirm, list_still,
+                                      open_tab, set_filter, shows_gems)
 from farmbot.tasks.search import Loot
 from farmbot.text import TextStyle
 
@@ -428,16 +428,21 @@ def collect_resources(game: Game, kinds: tuple[str, ...] = ("gold", "elixir", "d
     player); a kind's picture, if taught, is the fallback. Returns the
     kinds collected."""
     collected = []
+    screen = None
+    found_bubbles = None
     for kind in kinds:
-        screen = game.refresh()
+        if screen is None:
+            screen = game.refresh()
+            found_bubbles = bubbles.find(screen)
         h, w = screen.shape[:2]
-        seen = [b for b in bubbles.find(screen) if b.kind == kind and not near_side_buttons(b.x, b.y, w, h)]
+        seen = [b for b in found_bubbles if b.kind == kind and not near_side_buttons(b.x, b.y, w, h)]
         if seen:
             # The one nearest the middle (any one collects them all).
             best = min(seen, key=lambda b: abs(b.x - w / 2) + abs(b.y - h / 2))
             game.tap(best.x, best.y)
             game.wait(COLLECT_SETTLE)
             collected.append(kind)
+            screen = found_bubbles = None
             continue
         name = COLLECTOR_PICTURES.get(kind)
         if name is None or not game.has(name):
@@ -450,6 +455,7 @@ def collect_resources(game: Game, kinds: tuple[str, ...] = ("gold", "elixir", "d
         game.tap_match(bubble)
         game.wait(COLLECT_SETTLE)
         collected.append(kind)
+        screen = found_bubbles = None
     if collected:
         log.info("Collected %s", ", ".join(collected))
     return collected
@@ -927,22 +933,17 @@ def _confirm_walls(game: Game, timeout: float = 4) -> bool | None:
     doesn't matter how many walls ended up selected. ``None``: it asked
     for gems, and was left alone."""
     okay = game.has(T.OKAY)
-    deadline = game.clock() + timeout
-    while True:
-        game.refresh()
-        confirm = green_confirm(game) if game.has(T.UPGRADE_CONFIRM) else None
+
+    def find_button(g: Game):
+        confirm = green_confirm(g) if g.has(T.UPGRADE_CONFIRM) else None
         if confirm is None and okay:
-            confirm = game.find(T.OKAY)
-        if confirm is not None:
-            if asks_for_gems(game, confirm.y):
-                log.warning("Walls: the upgrade asks for gems; leaving it alone")
-                _keep_screen(WALL_SCREENS, game.screen)
-                return None
-            game.tap_match(confirm)
-            return True
-        if game.clock() >= deadline:
-            return False
-        game.wait(CONFIRM_POLL)
+            confirm = g.find(T.OKAY)
+        return confirm
+
+    return confirm_wall_window(
+        game, find_button, timeout, CONFIRM_POLL, "Walls",
+        on_gems=lambda g: _keep_screen(WALL_SCREENS, g.screen), gems_result=None,
+    )
 
 
 def close_all_windows(game: Game) -> None:
@@ -988,6 +989,9 @@ OBSTACLE_REMOVE = "obstacles/remove"
 OBSTACLE_PRICES = {"Gem Box": (1_000,), "Stone": (500, 10_000, 20_000),
                    "Tree": (2_000, 7_500, 10_000), "Bush": (250,), "Trunk": (1_000,), "Mushroom": (100,)}
 MUSHROOM_PRICE_STYLE = TextStyle(max_saturation=60, min_value=225)
+OBSTACLE_SELECT_WAIT = 0.5  # after selecting an obstacle on the map, for its panel to open
+OBSTACLE_DEBIT_TIMEOUT = 12  # seconds at most to verify an obstacle removal's exact debit
+OBSTACLE_DEBIT_POLL = 0.7  # between resource readings while verifying the removal debit
 
 
 
@@ -1202,7 +1206,7 @@ def remove_home_obstacle(game: Game, kind: str, read_bank: Callable[[], Loot | N
     reference = game.screen.copy()
     for target in sorted(candidates, key=lambda match: (-match.score, match.y, match.x))[:OBSTACLE_TRIES]:
         game.tap_match(target)
-        game.wait(0.5)
+        game.wait(OBSTACLE_SELECT_WAIT)
         checkpoint()
         before = read_bank()
         if screens.identify(game, refresh=False) is not screens.Screen.HOME:
@@ -1226,10 +1230,10 @@ def remove_home_obstacle(game: Game, kind: str, read_bank: Callable[[], Loot | N
     try:
         game.tap_once(action.x, action.y)
         log.info("%s Remove dispatched for %d %s", label, price, currency)
-        deadline = game.clock() + 12
+        deadline = game.clock() + OBSTACLE_DEBIT_TIMEOUT
         last = None
         while game.clock() < deadline:
-            game.wait(0.7, exact=True)
+            game.wait(OBSTACLE_DEBIT_POLL, exact=True)
             actual = read_bank()
             if screens.identify(game, refresh=False) is not screens.Screen.HOME:
                 break

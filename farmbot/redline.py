@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import cv2
 import numpy as np
@@ -135,9 +136,12 @@ def _strokes(mask: np.ndarray, cfg: RedLineConfig) -> np.ndarray:
     count, labels, stats, _ = cv2.connectedComponentsWithStats(strokes)
     long = [i for i in range(1, count)
             if max(stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]) >= cfg.line_min_stroke]
-    return np.isin(labels, long).astype(np.uint8) * 255
+    lut = np.zeros(count, dtype=np.uint8)
+    lut[long] = 255
+    return lut[labels]
 
 
+@lru_cache(maxsize=16)
 def _line_kernel(length: int, slope: float) -> np.ndarray:
     """A one-pixel line ``length`` wide at ``slope`` (y down), as a kernel."""
     h = round(length * abs(slope)) + 1
@@ -153,7 +157,9 @@ def _blob_points(mask: np.ndarray, min_area: int) -> np.ndarray:
     big = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] >= min_area]
     if not big:
         return np.empty((0, 2), int)
-    ys, xs = np.nonzero(np.isin(labels, big))
+    lut = np.zeros(count, dtype=bool)
+    lut[big] = True
+    ys, xs = np.nonzero(lut[labels])
     return np.column_stack([xs, ys])
 
 

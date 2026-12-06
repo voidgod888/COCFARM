@@ -120,9 +120,14 @@ def name_card(card: np.ndarray, pictures: list[tuple[str, np.ndarray]]) -> str |
     """The unit whose picture ``card`` looks most like among ``pictures``,
     or None if none looks enough alike."""
     art = cv2.cvtColor(_art(card), cv2.COLOR_BGR2GRAY)
+    resized: dict[tuple[int, int], np.ndarray] = {}
     best, best_score = None, SAME_UNIT
     for name, picture in pictures:
-        sized = cv2.resize(art, (picture.shape[1], picture.shape[0]))
+        size = (picture.shape[1], picture.shape[0])
+        sized = resized.get(size)
+        if sized is None:
+            sized = cv2.resize(art, size)
+            resized[size] = sized
         score = float(cv2.matchTemplate(sized, picture, cv2.TM_CCOEFF_NORMED)[0, 0])
         if score > best_score:
             best, best_score = name, score
@@ -131,8 +136,12 @@ def name_card(card: np.ndarray, pictures: list[tuple[str, np.ndarray]]) -> str |
 
 def _columns(screen: np.ndarray, y0: int, y1: int) -> list[tuple[int, int]]:
     """Left and right edge of each whole card in a row, from the gaps between them."""
+    h = screen.shape[0]
+    top, bot = max(0, y0 + 7), min(h, y1 - 7)
+    if bot <= top:
+        return []
     x0, x1 = PANEL_X
-    band = screen[y0 + 7:y1 - 7, x0:x1].astype(np.int16)
+    band = screen[top:bot, x0:x1].astype(np.int16)
     gap = list((np.abs(band - GAP_BGR).max(axis=2) < 14).mean(axis=0) > 0.5)
     # A greyed-out card's picture can have a stripe as light as the gap:
     # not a gap unless it's as wide as one (or the card is split and lost).
@@ -162,9 +171,12 @@ def read_cards(screen: np.ndarray, rows: Sequence[tuple[int, int]], pictures: li
                dy: int = 0) -> list[DonateCard]:
     """The donate window's cards in ``rows`` (moved down ``dy``), each named
     and marked whether it can be given (in colour)."""
+    h = screen.shape[0]
     cards = []
     for y0, y1 in rows:
-        y0, y1 = y0 + dy, y1 + dy
+        y0, y1 = max(0, y0 + dy), min(h, y1 + dy)
+        if y1 <= y0:
+            continue
         for left, right in _columns(screen, y0, y1):
             card = screen[y0:y1, left:right]
             saturation = float(cv2.cvtColor(_art(card), cv2.COLOR_BGR2HSV)[:, :, 1].mean())

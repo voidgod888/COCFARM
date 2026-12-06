@@ -178,10 +178,11 @@ def cmd_run(args: argparse.Namespace) -> int:
     device = _device(args, cfg, retry=True)
     stop = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop.set())
+    from farmbot.engine.runner import build_bot, build_game
+
+    game = build_game(device, cfg, vision=_vision(cfg), stop_event=stop, game_cls=Game)
     reopen = (lambda: bluestacks.restart_emulator(cfg.device)) if cfg.device.mode in EMULATORS else None
-    Bot(Game(device, _vision(cfg), stop_event=stop, ui_scale=cfg.device.ui_scale,
-             window_scale=cfg.device.window_scale,
-             picture_scales=cfg.device.picture_scales), cfg, reopen_device=reopen).run()
+    build_bot(device, cfg, game=game, bot_cls=Bot, reopen_device=reopen).run()
     return 0
 
 
